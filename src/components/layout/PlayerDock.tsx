@@ -14,7 +14,8 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { formatTimeSec, type DemoTrack } from '../../data/mockLibrary';
+import { formatTimeSec } from '../../lib/format';
+import type { DemoTrack } from '../../types/nocturne';
 import { ArtworkImage } from '../ui/ArtworkImage';
 
 export interface PlayerDockProps {
@@ -272,6 +273,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
             )}
           </button>
           <input
+            id="player-volume-slider"
+            name="volume"
             type="range"
             min={0}
             max={100}

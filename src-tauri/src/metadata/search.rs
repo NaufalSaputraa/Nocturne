@@ -41,13 +41,27 @@ fn best_thumb(thumbs: &[rustypipe::model::Thumbnail]) -> String {
         .unwrap_or_default()
 }
 
-fn map_track(item: &TrackItem) -> TrackMetadata {
-    let artist = item
-        .artists
+fn is_generic_type_label(name: &str, has_id: bool) -> bool {
+    if has_id {
+        return false;
+    }
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "song" | "video" | "track" | "episode" | "single" | "album" | "ep" | "playlist"
+    )
+}
+
+fn format_artists(artists: &[rustypipe::model::ArtistId]) -> String {
+    artists
         .iter()
-        .map(|a| a.name.as_str())
+        .filter(|a| !a.name.trim().is_empty() && !is_generic_type_label(&a.name, a.id.is_some()))
+        .map(|a| a.name.trim())
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+fn map_track(item: &TrackItem) -> TrackMetadata {
+    let artist = format_artists(&item.artists);
     let mut thumb = best_thumb(&item.cover);
     if thumb.is_empty() && !item.id.is_empty() {
         thumb = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", item.id);
@@ -67,12 +81,7 @@ fn map_track(item: &TrackItem) -> TrackMetadata {
 }
 
 fn map_album(item: &AlbumItem) -> AlbumSummary {
-    let artist = item
-        .artists
-        .iter()
-        .map(|a| a.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let artist = format_artists(&item.artists);
     AlbumSummary {
         id: item.id.clone(),
         title: item.name.clone(),
@@ -118,29 +127,45 @@ impl Default for RustypipeCatalogProvider {
 #[async_trait]
 impl CatalogProvider for RustypipeCatalogProvider {
     async fn search_catalog(&self, query: &str) -> Result<SearchResult, AppError> {
-        let res = self
-            .client
-            .query()
-            .music_search_main(query)
-            .await
+        let q1 = self.client.query();
+        let q2 = self.client.query();
+        let (main_res, tracks_res) = tokio::join!(
+            q1.music_search_main(query),
+            q2.music_search_tracks(query),
+        );
+        let res = main_res
             .map_err(|e| AppError::Extraction(format!("music_search_main failed: {e}")))?;
 
         let mut out = SearchResult::default();
+        if let Ok(tracks_page) = tracks_res {
+            for t in tracks_page.items.items {
+                out.songs.push(map_track(&t));
+            }
+        }
+
         for item in res.items.items {
             match item {
                 MusicItem::Track(t) => {
                     let mapped = map_track(&t);
+                    let enriched = out
+                        .songs
+                        .iter()
+                        .find(|s| s.video_id == mapped.video_id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            out.songs.push(mapped.clone());
+                            mapped
+                        });
                     if out.top_result.is_none() {
                         out.top_result = Some(TopResultItem {
-                            id: mapped.video_id.clone(),
+                            id: enriched.video_id.clone(),
                             kind: "song".to_string(),
-                            title: mapped.title.clone(),
-                            subtitle: mapped.artist.clone(),
-                            thumbnail_url: mapped.thumbnail_url.clone(),
-                            track: Some(mapped.clone()),
+                            title: enriched.title.clone(),
+                            subtitle: enriched.artist.clone(),
+                            thumbnail_url: enriched.thumbnail_url.clone(),
+                            track: Some(enriched),
                         });
                     }
-                    out.songs.push(mapped);
                 }
                 MusicItem::Album(a) => {
                     let mapped = map_album(&a);
@@ -259,5 +284,13 @@ mod tests {
         let filtered = deduplicate_radio_tracks(candidates, &existing);
         let ids: Vec<&str> = filtered.iter().map(|t| t.video_id.as_str()).collect();
         assert_eq!(ids, vec!["v3", "v4"]);
+    }
+
+    #[test]
+    fn is_generic_type_label_filters_only_unlinked_media_labels() {
+        assert!(is_generic_type_label("Song", false));
+        assert!(is_generic_type_label(" video ", false));
+        assert!(!is_generic_type_label("Song", true));
+        assert!(!is_generic_type_label("NIKI", false));
     }
 }

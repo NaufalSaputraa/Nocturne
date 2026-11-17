@@ -111,7 +111,10 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         <Search className="w-4 h-4 text-[#A1A1AA] shrink-0" />
         <input
           ref={inputRef}
+          id="nocturne-global-search"
+          name="searchQuery"
           type="text"
+          aria-label="Search songs, artists, or paste link"
           value={searchQuery}
           onChange={(e) => onSearchChange(e.target.value)}
           onFocus={() => {

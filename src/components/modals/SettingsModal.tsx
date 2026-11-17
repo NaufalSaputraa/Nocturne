@@ -336,6 +336,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                   </div>
                   <input
+                    id="settings-crossfade-sec"
+                    name="crossfadeSec"
                     type="range"
                     min={0}
                     max={12}
@@ -382,6 +384,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
                   <input
+                    id="settings-lru-cache-path"
+                    name="lruCachePath"
                     type="text"
                     value={draft.lruCachePath}
                     onChange={(e) =>
@@ -397,6 +401,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                   </div>
                   <input
+                    id="settings-lru-limit-gb"
+                    name="lruLimitGb"
                     type="range"
                     min={1}
                     max={20}
@@ -431,6 +437,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     Offline Downloads Folder
                   </span>
                   <input
+                    id="settings-offline-downloads-path"
+                    name="offlineDownloadsPath"
                     type="text"
                     value={draft.offlineDownloadsPath}
                     onChange={(e) =>
@@ -729,6 +737,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </label>
                       <input
                         id="ytm-cookie-input"
+                        name="ytmCookie"
                         type="password"
                         value={ytmCookieInput}
                         onChange={(e) => setYtmCookieInput(e.target.value)}

@@ -14,11 +14,8 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import {
-  formatTimeSec,
-  type DemoTrack,
-} from '../data/mockLibrary';
-import type { LyricLine } from '../types/nocturne';
+import { formatTimeSec } from '../lib/format';
+import type { DemoTrack, LyricLine } from '../types/nocturne';
 import { runWindowAction } from '../lib/windowControls';
 import { InteractiveLyricLine } from '../components/lyrics/InteractiveLyricLine';
 

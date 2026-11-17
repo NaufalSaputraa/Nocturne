@@ -152,3 +152,50 @@ export interface AppSettings {
   discordRpcEnabled: boolean;
   ytmConnected: boolean;
 }
+
+export interface DemoTrack {
+  video_id: string;
+  title: string;
+  artist: string;
+  album: string;
+  year: number;
+  duration_sec: number;
+  date_added: string;
+  thumbnail_url: string;
+  liked: boolean;
+  offline: boolean;
+  accentColor: string;
+}
+
+export interface DemoPlaylist {
+  id: string;
+  name: string;
+  description: string;
+  source: 'local' | 'ytm';
+  curator: string;
+  cover_url: string;
+  tracks: string[];
+}
+
+export interface DemoAlbum {
+  id: string;
+  title: string;
+  artist: string;
+  year: number;
+  kind: string;
+  cover_url: string;
+}
+
+export interface DemoArtist {
+  id: string;
+  name: string;
+  listeners: string;
+  verified: boolean;
+  avatar_url: string;
+}
+
+export interface DemoLyricLine {
+  start_time_ms: number;
+  end_time_ms: number;
+  text: string;
+}

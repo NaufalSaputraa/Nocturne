@@ -1,10 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Heart, Mic2, Radio, RotateCcw } from 'lucide-react';
-import {
-  formatTimeSec,
-  type DemoTrack,
-} from '../../data/mockLibrary';
-import type { LyricLine } from '../../types/nocturne';
+import { formatTimeSec } from '../../lib/format';
+import type { DemoTrack, LyricLine } from '../../types/nocturne';
 import { InteractiveLyricLine } from '../lyrics/InteractiveLyricLine';
 import { ArtworkImage } from '../ui/ArtworkImage';
 
@@ -15,6 +12,7 @@ export interface RightPanelProps {
   autoplayEnabled: boolean;
   currentTimeMs: number;
   lyrics: LyricLine[];
+  isLoadingLyrics?: boolean;
   lyricOffsetMs?: number;
   onToggleAutoplay: () => void;
   onClearQueue: () => void;
@@ -35,6 +33,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   autoplayEnabled,
   currentTimeMs,
   lyrics,
+  isLoadingLyrics = false,
   lyricOffsetMs = 0,
   onToggleAutoplay,
   onClearQueue,
@@ -242,7 +241,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             </button>
           </div>
           <div className="flex-1 overflow-y-auto space-y-2 pl-5 pr-1">
-            {lyrics.length === 0 ? (
+            {isLoadingLyrics ? (
+              <p className="text-xs text-[#8E8E98] py-6 text-center animate-pulse">
+                Fetching synced lyrics...
+              </p>
+            ) : lyrics.length === 0 ? (
               <p className="text-xs text-[#8E8E98] py-6 text-center">
                 No synced lyrics available for this track.
               </p>

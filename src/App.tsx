@@ -75,7 +75,9 @@ export function App() {
   ]);
   const [historyIdx, setHistoryIdx] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
-  const [showRightPanel, setShowRightPanel] = useState(true);
+  const [showRightPanel, setShowRightPanel] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
   const [rightPanelTab, setRightPanelTab] = useState<'queue' | 'lyrics'>('queue');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('audio');
@@ -107,6 +109,7 @@ export function App() {
   const [lyricsLines, setLyricsLines] = useState<DemoLyricLine[]>(() =>
     inTauri ? [] : DEMO_ZEN_LYRICS,
   );
+  const [isLoadingLyrics, setIsLoadingLyrics] = useState(false);
   const [lyricSource, setLyricSource] = useState<'LRCLIB' | 'YouTube Music' | 'None'>(() =>
     inTauri ? 'None' : 'LRCLIB',
   );
@@ -125,6 +128,16 @@ export function App() {
   });
 
   const route = history[historyIdx];
+
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth < 1024) {
+        setShowRightPanel(false);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
   const currentTrack =
     tracks.find((t) => t.video_id === activeTrackId) ?? tracks[0] ?? EMPTY_TRACK;
   const durationMs = currentTrack.duration_sec * 1000;
@@ -146,6 +159,7 @@ export function App() {
 
     let cancelled = false;
     setLyricsLines([]);
+    setIsLoadingLyrics(true);
     void tauriApi
       .getSyncedLyrics(
         currentTrack.video_id,
@@ -169,6 +183,9 @@ export function App() {
         if (cancelled) return;
         setLyricsLines([]);
         setLyricSource('None');
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingLyrics(false);
       });
 
     return () => {
@@ -848,6 +865,7 @@ export function App() {
             autoplayEnabled={autoplayEnabled}
             currentTimeMs={currentTimeMs}
             lyrics={lyricsLines}
+            isLoadingLyrics={isLoadingLyrics}
             lyricOffsetMs={lyricOffsetMs}
             activeTab={rightPanelTab}
             onTabChange={setRightPanelTab}

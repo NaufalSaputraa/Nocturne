@@ -19,11 +19,8 @@ import {
   InteractiveDropdown,
   type DropdownOption,
 } from '../components/ui/InteractiveDropdown';
-import {
-  formatTimeSec,
-  type DemoPlaylist,
-  type DemoTrack,
-} from '../data/mockLibrary';
+import { formatTimeSec } from '../lib/format';
+import type { DemoPlaylist, DemoTrack } from '../types/nocturne';
 import { ArtworkImage } from '../components/ui/ArtworkImage';
 
 type SortKey = 'custom' | 'title' | 'duration';
@@ -160,7 +157,10 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
               className="flex items-center gap-2 mb-1"
             >
               <input
+                id="playlist-rename-input"
+                name="playlistName"
                 type="text"
+                aria-label="Playlist name"
                 value={draftName}
                 onChange={(e) => setDraftName(e.target.value)}
                 autoFocus
@@ -316,7 +316,10 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
         <div className="w-60 bg-[#222226] rounded-lg px-3 py-1.5 flex items-center gap-2">
           <Search className="w-4 h-4 text-[#8E8E98] shrink-0" />
           <input
+            id="playlist-track-filter"
+            name="playlistTrackFilter"
             type="text"
+            aria-label="Filter tracks"
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
             placeholder="Filter tracks"

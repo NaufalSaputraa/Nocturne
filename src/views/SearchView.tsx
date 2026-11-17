@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { ArrowLeft, BadgeCheck, Heart, Info, Loader2, Play, SearchX } from 'lucide-react';
-import type { SearchResult, TrackMetadata } from '../types/nocturne';
-import {
-  formatTimeSec,
-  type DemoAlbum,
-  type DemoArtist,
-  type DemoPlaylist,
-  type DemoTrack,
-} from '../data/mockLibrary';
+import type {
+  DemoAlbum,
+  DemoArtist,
+  DemoPlaylist,
+  DemoTrack,
+  SearchResult,
+  TrackMetadata,
+} from '../types/nocturne';
+import { formatTimeSec } from '../lib/format';
 import { ArtworkImage } from '../components/ui/ArtworkImage';
 
 export type SearchFilter = 'All' | 'Songs' | 'Albums' | 'Artists' | 'Playlists';

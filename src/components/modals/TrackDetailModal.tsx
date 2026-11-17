@@ -11,7 +11,8 @@ import {
   Play,
   X,
 } from 'lucide-react';
-import { formatTimeSec, type DemoTrack } from '../../data/mockLibrary';
+import { formatTimeSec } from '../../lib/format';
+import type { DemoTrack } from '../../types/nocturne';
 import { ArtworkImage } from '../ui/ArtworkImage';
 
 export interface TrackDetailModalProps {

@@ -9,7 +9,7 @@ import {
   Plus,
   TrendingUp,
 } from 'lucide-react';
-import type { DemoPlaylist } from '../../data/mockLibrary';
+import type { DemoPlaylist } from '../../types/nocturne';
 
 export type NavSection = 'home' | 'explore' | 'trending' | 'liked' | 'history' | 'offline';
 
@@ -169,7 +169,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="mb-3 p-2.5 rounded-lg bg-[#222226] border border-[#27272A] flex flex-col gap-2"
             >
               <input
+                id="sidebar-new-playlist-name"
+                name="newPlaylistName"
                 type="text"
+                aria-label="Playlist name"
                 value={newPlaylistName}
                 onChange={(e) => {
                   setNewPlaylistName(e.target.value);
