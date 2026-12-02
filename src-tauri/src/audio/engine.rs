@@ -217,6 +217,32 @@ pub struct MpvAudioEngine {
 unsafe impl Send for MpvAudioEngine {}
 
 impl MpvAudioEngine {
+    /// Checks whether the `libmpv` dynamic library exists in `resource_dir`, next to the
+    /// executable, or in the current working directory without loading it into memory.
+    pub fn is_available(resource_dir: Option<&Path>) -> bool {
+        let lib_name = if cfg!(windows) {
+            "libmpv-2.dll"
+        } else if cfg!(target_os = "macos") {
+            "libmpv.2.dylib"
+        } else {
+            "libmpv.so.2"
+        };
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = resource_dir {
+            candidates.push(dir.join("binaries").join(lib_name));
+            candidates.push(dir.join(lib_name));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                candidates.push(parent.join("binaries").join(lib_name));
+                candidates.push(parent.join(lib_name));
+            }
+        }
+        candidates.push(PathBuf::from(lib_name));
+        candidates.into_iter().any(|p| p.exists())
+    }
+
     /// Loads `libmpv-2.dll` (or `libmpv.so` on Unix) from `resource_dir` or system paths
     /// and initializes an audio-only `mpv` instance.
     pub fn new(resource_dir: Option<&Path>) -> Result<Self, AppError> {
@@ -308,9 +334,9 @@ impl MpvAudioEngine {
                 ("prefetch-playlist", "yes"),
                 ("ytdl", "no"),
                 ("cache", "yes"),
-                ("cache-secs", "120"),
-                ("demuxer-max-bytes", "33554432"),
-                ("demuxer-max-back-bytes", "16777216"),
+                ("cache-secs", "60"),
+                ("demuxer-max-bytes", "8388608"),
+                ("demuxer-max-back-bytes", "4194304"),
                 ("demuxer-readahead-secs", "30"),
                 ("network-timeout", "15"),
                 (

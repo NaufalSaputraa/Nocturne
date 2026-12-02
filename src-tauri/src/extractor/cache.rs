@@ -151,6 +151,47 @@ impl LruDiskCache {
         Some(entry.path.clone())
     }
 
+    /// Returns a unique temporary file path inside the cache directory for streaming downloads.
+    pub fn temp_path_for(&self, video_id: &str, ext: &str) -> PathBuf {
+        let clean_ext = ext.trim_start_matches('.');
+        let seq = self.next_seq();
+        self.dir.join(format!("{video_id}.{clean_ext}.{seq}.tmp"))
+    }
+
+    /// Promotes a completed temporary file into the LRU disk cache, evicting oldest entries
+    /// if total size exceeds `max_bytes`.
+    pub fn commit_temp_file(
+        &self,
+        video_id: &str,
+        ext: &str,
+        tmp_path: &std::path::Path,
+    ) -> Result<PathBuf, AppError> {
+        let clean_ext = ext.trim_start_matches('.');
+        let file_path = self.dir.join(format!("{video_id}.{clean_ext}"));
+        let size_bytes = std::fs::metadata(tmp_path).map_err(AppError::from)?.len();
+        if let Err(err) = std::fs::rename(tmp_path, &file_path) {
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(err.into());
+        }
+
+        let seq = self.next_seq();
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|e| AppError::Other(format!("LRU lock poisoned: {e}")))?;
+        guard.insert(
+            video_id.to_string(),
+            DiskEntry {
+                path: file_path.clone(),
+                size_bytes,
+                last_used_seq: seq,
+            },
+        );
+
+        self.evict_if_needed_locked(&mut guard, Some(video_id));
+        Ok(file_path)
+    }
+
     /// Atomically writes `data` for `video_id` with extension `ext`, evicting oldest entries
     /// until total size is within `max_bytes`.
     pub fn put_bytes(&self, video_id: &str, ext: &str, data: &[u8]) -> Result<PathBuf, AppError> {
@@ -317,5 +358,25 @@ mod tests {
         assert!(cache.remove("corrupt_1"));
         assert!(!path.exists());
         assert_eq!(cache.get_path("corrupt_1"), None);
+    }
+
+    #[test]
+    fn lru_disk_cache_commit_temp_file_promotes_and_evicts() {
+        let dir = tempdir().expect("tempdir");
+        let cache = LruDiskCache::new(dir.path().to_path_buf(), 8 * 1024).expect("create cache");
+        let _ = cache
+            .put_bytes("old_track", "m4a", &vec![0x11u8; 5 * 1024])
+            .expect("put old_track");
+
+        let tmp_path = cache.temp_path_for("new_track", "m4a");
+        std::fs::write(&tmp_path, vec![0x22u8; 5 * 1024]).expect("write tmp");
+        let committed = cache
+            .commit_temp_file("new_track", "m4a", &tmp_path)
+            .expect("commit_temp_file");
+
+        assert!(!tmp_path.exists());
+        assert!(committed.exists());
+        assert_eq!(cache.get_path("new_track"), Some(committed));
+        assert_eq!(cache.get_path("old_track"), None);
     }
 }

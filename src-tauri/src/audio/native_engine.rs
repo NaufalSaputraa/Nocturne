@@ -39,6 +39,23 @@ struct NativeTelemetry {
     gapless_advanced: bool,
 }
 
+impl NativeTelemetry {
+    fn take_state(&mut self) -> BackendState {
+        let gapless_advanced = std::mem::replace(&mut self.gapless_advanced, false);
+        let eof_reached = std::mem::replace(&mut self.eof_reached, false);
+        let playback_failed = std::mem::replace(&mut self.playback_failed, false);
+        BackendState {
+            position_ms: self.position_ms,
+            duration_ms: self.duration_ms,
+            is_playing: self.is_playing,
+            is_buffering: self.is_buffering,
+            eof_reached,
+            playback_failed,
+            gapless_advanced,
+        }
+    }
+}
+
 struct PreparedTrack {
     video_id: String,
     spool: ProgressiveSpool,
@@ -417,16 +434,7 @@ impl AudioBackend for NativeAudioEngine {
 
     fn poll_state(&mut self) -> BackendState {
         let mut guard = self.telemetry.lock().unwrap_or_else(|p| p.into_inner());
-        let gapless_advanced = std::mem::replace(&mut guard.gapless_advanced, false);
-        BackendState {
-            position_ms: guard.position_ms,
-            duration_ms: guard.duration_ms,
-            is_playing: guard.is_playing,
-            is_buffering: guard.is_buffering,
-            eof_reached: guard.eof_reached,
-            playback_failed: guard.playback_failed,
-            gapless_advanced,
-        }
+        guard.take_state()
     }
 
     fn active_engine_name(&self) -> &'static str {
@@ -1100,8 +1108,8 @@ fn audio_thread_main(
                     std::thread::sleep(DRAIN_POLL);
                 }
             }
-        } else if draining_eof {
-            if live_chunks.load(Ordering::Relaxed) == 0 {
+        } else if draining_eof && !paused {
+            if output.player.empty() || live_chunks.load(Ordering::Relaxed) == 0 {
                 draining_eof = false;
                 active = None;
                 let mut guard = telemetry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1126,5 +1134,35 @@ fn audio_thread_main(
             guard.is_playing = !paused;
             guard.is_buffering = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_telemetry_consumes_eof_and_failure_flags_once() {
+        let mut telemetry = NativeTelemetry {
+            position_ms: 120_000,
+            duration_ms: 180_000,
+            is_playing: false,
+            is_buffering: false,
+            eof_reached: true,
+            playback_failed: true,
+            gapless_advanced: true,
+        };
+
+        let first = telemetry.take_state();
+        assert!(first.eof_reached);
+        assert!(first.playback_failed);
+        assert!(first.gapless_advanced);
+        assert_eq!(first.position_ms, 120_000);
+        assert_eq!(first.duration_ms, 180_000);
+
+        let second = telemetry.take_state();
+        assert!(!second.eof_reached);
+        assert!(!second.playback_failed);
+        assert!(!second.gapless_advanced);
     }
 }

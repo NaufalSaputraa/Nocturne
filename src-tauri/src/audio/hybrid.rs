@@ -34,11 +34,15 @@ enum EngineSlot {
     Mpv,
 }
 
+/// Deferred factory that initializes `libmpv` only when first needed.
+pub type MpvFactory = Box<dyn FnOnce() -> Result<Box<dyn AudioBackend>, AppError> + Send>;
+
 /// Hybrid audio coordinator pairing the pure-Rust `NativeAudioEngine` (`rodio` + `cpal`)
 /// with `libmpv` as automatic codec/speed/availability fallback or explicit user choice.
 pub struct HybridAudioBackend {
     native: Option<Box<dyn AudioBackend>>,
     mpv: Option<Box<dyn AudioBackend>>,
+    mpv_factory: Option<MpvFactory>,
     preferred: AudioEngineMode,
     active_slot: EngineSlot,
     active_label: Arc<RwLock<String>>,
@@ -71,6 +75,7 @@ impl HybridAudioBackend {
         Self {
             native,
             mpv,
+            mpv_factory: None,
             preferred,
             active_slot,
             active_label: Arc::new(RwLock::new(label_str.to_string())),
@@ -80,6 +85,57 @@ impl HybridAudioBackend {
             current_eq: vec![0.0; 10],
             current_device: "auto".to_string(),
         }
+    }
+
+    /// Creates a `HybridAudioBackend` that initializes `libmpv` lazily via `mpv_factory`
+    /// only when `mpv` mode, non-unit speed, or an `.opus`/`.webm`/fallback track needs it.
+    pub fn with_lazy_mpv(
+        native: Option<Box<dyn AudioBackend>>,
+        mpv_factory: Option<MpvFactory>,
+        initial_mode: &str,
+    ) -> Self {
+        let mut backend = Self::new(native, None, initial_mode);
+        backend.mpv_factory = mpv_factory;
+        if backend.preferred == AudioEngineMode::Mpv || backend.native.is_none() {
+            let _ = backend.ensure_mpv();
+            let slot = if backend.mpv.is_some() {
+                EngineSlot::Mpv
+            } else if backend.native.is_some() {
+                EngineSlot::Native
+            } else {
+                EngineSlot::Mpv
+            };
+            backend.set_active_slot(slot);
+        }
+        backend
+    }
+
+    fn has_mpv(&self) -> bool {
+        self.mpv.is_some() || self.mpv_factory.is_some()
+    }
+
+    fn ensure_mpv(&mut self) -> Option<&mut Box<dyn AudioBackend>> {
+        if self.mpv.is_none() {
+            if let Some(factory) = self.mpv_factory.take() {
+                match factory() {
+                    Ok(mut engine) => {
+                        let _ = engine.set_volume(self.current_volume, self.current_preamp);
+                        let _ = engine.set_equalizer(&self.current_eq);
+                        let _ = engine.set_speed(self.current_speed);
+                        if self.current_device != "auto" {
+                            let _ = engine.set_audio_device(&self.current_device);
+                        }
+                        self.mpv = Some(engine);
+                    }
+                    Err(err) => {
+                        log_line(&format!(
+                            "[Nocturne] Lazy libmpv initialization failed: {err}"
+                        ));
+                    }
+                }
+            }
+        }
+        self.mpv.as_mut()
     }
 
     /// Returns a shared handle updated whenever the active slot switches between `native` and `mpv`.
@@ -106,16 +162,16 @@ impl HybridAudioBackend {
 
     fn select_target_slot(&self, url: &str) -> EngineSlot {
         if self.preferred == AudioEngineMode::Mpv {
-            return if self.mpv.is_some() {
+            return if self.has_mpv() {
                 EngineSlot::Mpv
             } else {
                 EngineSlot::Native
             };
         }
-        if (self.current_speed - 1.0).abs() > 0.01 && self.mpv.is_some() {
+        if (self.current_speed - 1.0).abs() > 0.01 && self.has_mpv() {
             return EngineSlot::Mpv;
         }
-        if is_mpv_preferred_url(url) && self.mpv.is_some() {
+        if is_mpv_preferred_url(url) && self.has_mpv() {
             return EngineSlot::Mpv;
         }
         if self.native.is_some() {
@@ -190,7 +246,7 @@ impl AudioBackend for HybridAudioBackend {
                         Err(err) => {
                             let eq = self.current_eq.clone();
                             let speed = self.current_speed;
-                            if self.mpv.is_some() {
+                            if self.has_mpv() && self.ensure_mpv().is_some() {
                                 log_line(&format!(
                                     "[Nocturne] Native engine handoff to libmpv for {video_id} ({err})"
                                 ));
@@ -212,6 +268,7 @@ impl AudioBackend for HybridAudioBackend {
                 if let Some(native) = self.native.as_mut() {
                     let _ = native.stop();
                 }
+                let _ = self.ensure_mpv();
                 if self.mpv.is_some() {
                     self.set_active_slot(EngineSlot::Mpv);
                     let eq = self.current_eq.clone();
@@ -388,6 +445,9 @@ impl AudioBackend for HybridAudioBackend {
     fn set_engine_mode(&mut self, mode: &str) -> Result<(), AppError> {
         let next = AudioEngineMode::parse(mode);
         self.preferred = next;
+        if next == AudioEngineMode::Mpv {
+            let _ = self.ensure_mpv();
+        }
         let idle = !self.poll_state().is_playing;
         if idle {
             let slot = match (next, self.native.is_some(), self.mpv.is_some()) {
@@ -609,5 +669,65 @@ mod tests {
         assert_eq!(hybrid.active_engine_name(), "mpv");
         assert_eq!(m_loads.load(Ordering::SeqCst), 1);
         assert_eq!(n_loads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn hybrid_lazy_loads_mpv_only_when_needed() {
+        let (native, n_loads, _, _) = StubEngine::create("native", false);
+        let (mpv_engine, m_loads, _, _) = StubEngine::create("mpv", false);
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&factory_calls);
+        let mpv_holder = std::sync::Mutex::new(Some(mpv_engine));
+
+        let factory: MpvFactory = Box::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(mpv_holder.lock().unwrap().take().unwrap())
+        });
+
+        let mut hybrid = HybridAudioBackend::with_lazy_mpv(Some(native), Some(factory), "native");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
+
+        hybrid
+            .load_track_stream(
+                "v1",
+                "aac",
+                "https://cdn.local/song.m4a",
+                StreamSource::YtMusic,
+                None,
+                1.0,
+                0.8,
+            )
+            .unwrap();
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(n_loads.load(Ordering::SeqCst), 1);
+
+        hybrid
+            .load_track_stream(
+                "v2",
+                "opus",
+                "https://cdn.local/song.opus",
+                StreamSource::YtMusic,
+                None,
+                1.0,
+                0.8,
+            )
+            .unwrap();
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hybrid.active_engine_name(), "mpv");
+        assert_eq!(m_loads.load(Ordering::SeqCst), 1);
+
+        hybrid
+            .load_track_stream(
+                "v3",
+                "opus",
+                "https://cdn.local/song2.opus",
+                StreamSource::YtMusic,
+                None,
+                1.0,
+                0.8,
+            )
+            .unwrap();
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(m_loads.load(Ordering::SeqCst), 2);
     }
 }

@@ -158,6 +158,8 @@ impl WorkerState {
         };
         let url = fetch_url.to_string();
         tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
             const MAX_CACHE_FILE_BYTES: u64 = 50 * 1024 * 1024;
             let Ok(client) = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
@@ -178,32 +180,49 @@ impl WorkerState {
                     return;
                 }
             }
-            let mut buf = Vec::new();
+
+            let tmp_path = disk_cache.temp_path_for(&vid, &fmt);
+            let Ok(mut file) = tokio::fs::File::create(&tmp_path).await else {
+                return;
+            };
+            let mut written: u64 = 0;
+            let mut failed = false;
             loop {
                 match resp.chunk().await {
                     Ok(Some(chunk)) => {
-                        if (buf.len() as u64).saturating_add(chunk.len() as u64)
-                            > MAX_CACHE_FILE_BYTES
+                        let next_written = written.saturating_add(chunk.len() as u64);
+                        if next_written > MAX_CACHE_FILE_BYTES
+                            || file.write_all(&chunk).await.is_err()
                         {
-                            return;
+                            failed = true;
+                            break;
                         }
-                        buf.extend_from_slice(&chunk);
+                        written = next_written;
                     }
                     Ok(None) => break,
-                    Err(_) => return,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
                 }
             }
-            if buf.is_empty() {
+
+            if failed
+                || written == 0
+                || expected_len.is_some_and(|expected| written < expected)
+                || file.flush().await.is_err()
+            {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
                 return;
             }
-            if let Some(expected) = expected_len {
-                if (buf.len() as u64) < expected {
-                    return;
-                }
-            }
+            drop(file);
+
             let _ = tokio::task::spawn_blocking(move || {
                 if disk_cache.get_path(&vid).is_none() {
-                    let _ = disk_cache.put_bytes(&vid, &fmt, &buf);
+                    let _ = disk_cache.commit_temp_file(&vid, &fmt, &tmp_path);
+                } else {
+                    let _ = std::fs::remove_file(&tmp_path);
                 }
             })
             .await;
@@ -1024,7 +1043,10 @@ pub fn spawn_audio_worker_with_deps(
                             }
                         }
                     }
-                    if st.eof_reached {
+                    if st.eof_reached
+                        && state.inflight_load.is_none()
+                        && state.pending_burst.is_none()
+                    {
                         if let Some(track) = state.current_track.clone() {
                             let known_dur_ms = if st.duration_ms > 0 {
                                 st.duration_ms
@@ -2399,6 +2421,152 @@ mod tests {
             assert_eq!(g.loaded[1], "https://recovered.local/eof_track_1.m4a");
             assert_eq!(g.seeks, vec![86_400]);
         }
+        tx.send(AudioCommand::Shutdown).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn eof_with_crossfade_advances_once_without_skipping_during_slow_resolve() {
+        use crate::extractor::stream::PrimaryStreamProvider;
+        use async_trait::async_trait;
+
+        struct DelayedPrimary {
+            delay_for_id: &'static str,
+        }
+
+        #[async_trait]
+        impl PrimaryStreamProvider for DelayedPrimary {
+            async fn fetch_stream(
+                &self,
+                video_id: &str,
+                _quality: &str,
+            ) -> Result<StreamInfo, AppError> {
+                if video_id == self.delay_for_id {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                Ok(StreamInfo {
+                    video_id: video_id.to_string(),
+                    url: format!("https://cdn.local/{video_id}.m4a"),
+                    format: "m4a".to_string(),
+                    expires_at_unix: i64::MAX,
+                    perceptual_loudness_db: None,
+                    source: StreamSource::YtMusic,
+                    user_agent: None,
+                })
+            }
+        }
+
+        struct StickyEofBackend {
+            st: Arc<Mutex<BackendState>>,
+            loaded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl AudioBackend for StickyEofBackend {
+            fn load_and_play(
+                &mut self,
+                _url: &str,
+                _preamp_scale: f64,
+                _initial_volume: f32,
+            ) -> Result<(), AppError> {
+                let mut g = self.st.lock().unwrap();
+                g.is_playing = true;
+                g.duration_ms = 180_000;
+                g.position_ms = 0;
+                g.eof_reached = false;
+                Ok(())
+            }
+            fn load_track_stream(
+                &mut self,
+                video_id: &str,
+                _quality: &str,
+                url: &str,
+                _source: StreamSource,
+                _user_agent: Option<&str>,
+                preamp_scale: f64,
+                initial_volume: f32,
+            ) -> Result<(), AppError> {
+                self.loaded.lock().unwrap().push(video_id.to_string());
+                self.load_and_play(url, preamp_scale, initial_volume)
+            }
+            fn set_paused(&mut self, paused: bool) -> Result<(), AppError> {
+                self.st.lock().unwrap().is_playing = !paused;
+                Ok(())
+            }
+            fn seek_ms(&mut self, position_ms: u64) -> Result<(), AppError> {
+                self.st.lock().unwrap().position_ms = position_ms;
+                Ok(())
+            }
+            fn set_volume(&mut self, _volume: f32, _preamp_scale: f64) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<(), AppError> {
+                self.st.lock().unwrap().is_playing = false;
+                Ok(())
+            }
+            fn poll_state(&mut self) -> BackendState {
+                self.st.lock().unwrap().clone()
+            }
+        }
+
+        let extractor = Arc::new(DualTierExtractor::new(
+            Arc::new(DelayedPrimary { delay_for_id: "t2" }),
+            Arc::new(UnusedFallback),
+            Arc::new(MemoryStreamCache::new()),
+            None,
+        ));
+        let backend_state = Arc::new(Mutex::new(BackendState::default()));
+        let loaded = Arc::new(Mutex::new(Vec::new()));
+        let backend = Box::new(StickyEofBackend {
+            st: Arc::clone(&backend_state),
+            loaded: Arc::clone(&loaded),
+        });
+        let sink = Arc::new(MockSink {
+            syncs: Arc::new(Mutex::new(Vec::new())),
+            sync_count: AtomicUsize::new(0),
+        });
+
+        let tx = spawn_audio_worker(backend, extractor, sink, "auto".to_string(), 0.8);
+        let t1 = TrackMetadata {
+            duration_sec: 180,
+            ..sample_track("t1")
+        };
+        let t2 = TrackMetadata {
+            duration_sec: 180,
+            ..sample_track("t2")
+        };
+        let t3 = TrackMetadata {
+            duration_sec: 180,
+            ..sample_track("t3")
+        };
+
+        tx.send(AudioCommand::SetCrossfadeMs(4000)).await.unwrap();
+        tx.send(AudioCommand::SetQueue(vec![t1.clone(), t2, t3], 0))
+            .await
+            .unwrap();
+        tx.send(AudioCommand::PlayTrack(t1)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        {
+            let mut g = backend_state.lock().unwrap();
+            g.position_ms = 180_000;
+            g.duration_ms = 180_000;
+            g.is_playing = false;
+            g.eof_reached = true;
+        }
+
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if loaded.lock().unwrap().len() >= 2 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let ids = loaded.lock().unwrap().clone();
+        assert_eq!(
+            ids,
+            vec!["t1".to_string(), "t2".to_string()],
+            "EOF with crossfade must advance once to t2 without skipping to t3"
+        );
         tx.send(AudioCommand::Shutdown).await.unwrap();
     }
 }

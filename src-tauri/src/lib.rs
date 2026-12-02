@@ -259,9 +259,8 @@ pub fn run() {
                 RustypipeCatalogProvider::with_client(shared_rp.clone())
                     .with_ytmusic(ytmusic_handle.clone()),
             );
-            let tokio_rt = tauri::async_runtime::block_on(async {
-                tokio::runtime::Handle::current()
-            });
+            let tokio_rt =
+                tauri::async_runtime::block_on(async { tokio::runtime::Handle::current() });
             let mut spectrum_tap_opt: Option<SharedSpectrumTap> = None;
             let native_opt: Option<Box<dyn AudioBackend>> = match NativeAudioEngine::new(
                 tokio_rt,
@@ -276,7 +275,9 @@ pub fn run() {
                     Some(Box::new(native))
                 }
                 Err(err) => {
-                    eprintln!("[Nocturne] NativeAudioEngine unavailable ({err}); fallback to libmpv");
+                    eprintln!(
+                        "[Nocturne] NativeAudioEngine unavailable ({err}); fallback to libmpv"
+                    );
                     None
                 }
             };
@@ -298,7 +299,8 @@ pub fn run() {
                             let _ = spectrum_app.emit("audio-spectrum", bands);
                             was_active = true;
                         } else if was_active {
-                            let (bands, still_active) = SharedSpectrumTap::decay_bands(&mut smoothed);
+                            let (bands, still_active) =
+                                SharedSpectrumTap::decay_bands(&mut smoothed);
                             let _ = spectrum_app.emit("audio-spectrum", bands);
                             was_active = still_active;
                         }
@@ -306,27 +308,22 @@ pub fn run() {
                 });
             }
 
-            let (mpv_opt, mpv_active): (Option<Box<dyn AudioBackend>>, bool) =
-                match MpvAudioEngine::new(resource_dir.as_deref()) {
-                    Ok(mpv) => {
-                        eprintln!("[Nocturne] MpvAudioEngine initialized");
-                        (Some(Box::new(mpv)), true)
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "[Nocturne] libmpv-2.dll unavailable ({err}); using native/fallback backend"
-                        );
-                        (None, false)
-                    }
-                };
+            let mpv_active = MpvAudioEngine::is_available(resource_dir.as_deref());
+            let mpv_resource_dir = resource_dir.clone();
+            let mpv_factory = mpv_active.then(|| {
+                Box::new(move || {
+                    MpvAudioEngine::new(mpv_resource_dir.as_deref())
+                        .map(|m| Box::new(m) as Box<dyn AudioBackend>)
+                }) as crate::audio::hybrid::MpvFactory
+            });
 
             let (backend, active_audio_engine): (
                 Box<dyn AudioBackend>,
                 Arc<std::sync::RwLock<String>>,
-            ) = if native_opt.is_some() || mpv_opt.is_some() {
-                let hybrid = HybridAudioBackend::new(
+            ) = if native_opt.is_some() || mpv_active {
+                let hybrid = HybridAudioBackend::with_lazy_mpv(
                     native_opt,
-                    mpv_opt,
+                    mpv_factory,
                     &persisted_settings.audio_engine,
                 );
                 let label = hybrid.active_label_handle();

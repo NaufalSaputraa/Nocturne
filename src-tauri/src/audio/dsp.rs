@@ -120,6 +120,7 @@ pub struct PacedChunk {
     cue: AudioCue,
     live_chunks: Arc<AtomicUsize>,
     pool: BufferPool,
+    finished: bool,
 }
 
 impl PacedChunk {
@@ -142,15 +143,23 @@ impl PacedChunk {
             cue,
             live_chunks,
             pool,
+            finished: false,
+        }
+    }
+
+    fn mark_finished(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.live_chunks.fetch_sub(1, Ordering::Relaxed);
+            let buf = std::mem::take(&mut self.samples);
+            self.pool.keep(buf);
         }
     }
 }
 
 impl Drop for PacedChunk {
     fn drop(&mut self) {
-        self.live_chunks.fetch_sub(1, Ordering::Relaxed);
-        let buf = std::mem::take(&mut self.samples);
-        self.pool.keep(buf);
+        self.mark_finished();
     }
 }
 
@@ -159,9 +168,13 @@ impl Iterator for PacedChunk {
 
     fn next(&mut self) -> Option<f32> {
         if self.cue.generation() != self.generation {
+            self.mark_finished();
             return None;
         }
-        let sample = *self.samples.get(self.cursor)?;
+        let Some(&sample) = self.samples.get(self.cursor) else {
+            self.mark_finished();
+            return None;
+        };
         self.cursor += 1;
         self.cue.note_played_sample();
         Some(sample)
@@ -632,5 +645,46 @@ mod tests {
             !cue.take_boundary_crossed(),
             "crossing flag must clear on take"
         );
+    }
+
+    #[test]
+    fn paced_chunk_releases_live_count_when_exhausted_even_before_drop() {
+        let cue = AudioCue::default();
+        let pool = BufferPool::default();
+        let live = Arc::new(AtomicUsize::new(0));
+        let ch = NonZero::new(2).unwrap();
+        let sr = NonZero::new(48_000).unwrap();
+
+        let (player, mut output_src) = rodio::Player::new();
+        let chunk = PacedChunk::new(
+            vec![0.1, 0.2, 0.3, 0.4],
+            ch,
+            sr,
+            cue.generation(),
+            cue,
+            Arc::clone(&live),
+            pool,
+        );
+        player.append(chunk);
+        player.play();
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+
+        for _ in 0..64 {
+            let _ = output_src.next();
+            if player.empty() {
+                break;
+            }
+        }
+
+        assert!(
+            player.empty(),
+            "player queue should report empty after exhaustion"
+        );
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            0,
+            "live_chunks must drop to 0 on exhaustion even while rodio retains the last source"
+        );
+        drop(output_src);
     }
 }
