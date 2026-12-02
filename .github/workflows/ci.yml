@@ -10,6 +10,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  checks: write
+
 jobs:
   frontend:
     name: Frontend Checks & Build
@@ -78,3 +82,6 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: src-tauri
+          # RUSTSEC-2023-0071: unused optional sqlx-mysql -> rsa dep in Cargo.lock (not compiled)
+          # RUSTSEC-2026-0459: libsqlite3-sys 0.30.1 pinned by sqlx-sqlite 0.8.6 (local SQLite only; upgrade with sqlx 0.9)
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459
