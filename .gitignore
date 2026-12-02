@@ -10,3 +10,8 @@ src-tauri/target/
 src-tauri/rustypipe_cache.json
 src-tauri/binaries/*.dll
 src-tauri/binaries/*.exe
+.agents/
+graphify-out/
+src-tauri/rustypipe_reports/
+*.key
+.vscode/

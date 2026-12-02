@@ -7,6 +7,7 @@ export interface ClockAnchor {
   durationMs: number;
   isPlaying: boolean;
   isBuffering: boolean;
+  playbackRate?: number;
 }
 
 const DEFAULT_ANCHOR: ClockAnchor = {
@@ -15,6 +16,7 @@ const DEFAULT_ANCHOR: ClockAnchor = {
   durationMs: 0,
   isPlaying: false,
   isBuffering: false,
+  playbackRate: 1.0,
 };
 
 let currentAnchor: ClockAnchor = { ...DEFAULT_ANCHOR };
@@ -35,18 +37,21 @@ export function applySyncToAnchor(
     durationMs: sync.duration_ms > 0 ? sync.duration_ms : prev.durationMs,
     isPlaying: sync.is_playing,
     isBuffering: sync.is_buffering,
+    playbackRate: prev.playbackRate ?? 1.0,
   };
 }
 
 /**
- * Computes the interpolated playback timestamp in ms.
+ * Computes the interpolated playback timestamp in ms, scaled by `playbackRate`.
  * Freezes interpolation whenever `isPlaying === false` or `isBuffering === true`.
  */
 export function computeClockTimeMs(anchor: ClockAnchor, perfNow: number): number {
   if (!anchor.isPlaying || anchor.isBuffering) {
     return anchor.anchorPositionMs;
   }
-  const elapsed = Math.max(0, perfNow - anchor.anchorPerfNow);
+  const rate =
+    anchor.playbackRate && anchor.playbackRate > 0 ? anchor.playbackRate : 1.0;
+  const elapsed = Math.max(0, perfNow - anchor.anchorPerfNow) * rate;
   const next = anchor.anchorPositionMs + elapsed;
   return anchor.durationMs > 0 ? Math.min(anchor.durationMs, next) : next;
 }
@@ -68,6 +73,21 @@ export function resetClockAnchorForSeek(
     ...currentAnchor,
     anchorPositionMs: Math.max(0, positionMs),
     anchorPerfNow: perfNow,
+  };
+  listeners.forEach((cb) => cb());
+}
+
+export function setClockPlaybackRate(
+  rate: number,
+  perfNow = performance.now(),
+): void {
+  const safeRate = Number.isFinite(rate) && rate > 0 ? rate : 1.0;
+  const snapshotPos = computeClockTimeMs(currentAnchor, perfNow);
+  currentAnchor = {
+    ...currentAnchor,
+    anchorPositionMs: snapshotPos,
+    anchorPerfNow: perfNow,
+    playbackRate: safeRate,
   };
   listeners.forEach((cb) => cb());
 }

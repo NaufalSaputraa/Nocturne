@@ -63,4 +63,22 @@ describe('usePlaybackClock', () => {
     );
     expect(computeClockTimeMs(resumed, 3_100)).toBe(90_550);
   });
+
+  it('scales elapsed clock progression by playbackRate', () => {
+    const fastAnchor: ClockAnchor = {
+      anchorPositionMs: 10_000,
+      anchorPerfNow: 1_000,
+      durationMs: 180_000,
+      isPlaying: true,
+      isBuffering: false,
+      playbackRate: 1.5,
+    };
+    expect(computeClockTimeMs(fastAnchor, 3_000)).toBe(13_000);
+
+    const slowAnchor: ClockAnchor = {
+      ...fastAnchor,
+      playbackRate: 0.75,
+    };
+    expect(computeClockTimeMs(slowAnchor, 3_000)).toBe(11_500);
+  });
 });

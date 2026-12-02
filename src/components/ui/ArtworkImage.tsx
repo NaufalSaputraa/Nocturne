@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Disc3, ListMusic, Music, User } from 'lucide-react';
 
 export interface ArtworkImageProps {
@@ -14,13 +14,10 @@ export const ArtworkImage: React.FC<ArtworkImageProps> = ({
   className = '',
   kind = 'track',
 }) => {
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
 
   const trimmed = src?.trim() ?? '';
+  const failed = failedSrc === trimmed;
   if (!trimmed || failed) {
     const Icon =
       kind === 'artist'
@@ -32,13 +29,12 @@ export const ArtworkImage: React.FC<ArtworkImageProps> = ({
             : Music;
 
     return (
-      <div
-        role="img"
+      <span
         aria-label={alt}
         className={`flex items-center justify-center bg-[#27272A] text-[#A1A1AA] ${className}`}
       >
-        <Icon className="w-1/2 h-1/2 max-w-6 max-h-6 opacity-80" />
-      </div>
+        <Icon aria-hidden="true" className="w-1/2 h-1/2 max-w-6 max-h-6 opacity-80" />
+      </span>
     );
   }
 
@@ -46,7 +42,7 @@ export const ArtworkImage: React.FC<ArtworkImageProps> = ({
     <img
       src={trimmed}
       alt={alt}
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(trimmed)}
       className={className}
     />
   );

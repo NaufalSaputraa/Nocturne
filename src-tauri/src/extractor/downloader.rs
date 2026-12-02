@@ -1,11 +1,13 @@
-use std::path::PathBuf;
-use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 
 use crate::extractor::stream::DualTierExtractor;
-use crate::models::{AppError, DownloadProgressPayload, TrackMetadata};
+use crate::models::{AppError, DownloadProgressPayload, DownloadQueueItem, TrackMetadata};
 
 /// Indexed offline downloaded track row returned from SQLite `offline_downloads`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +28,36 @@ pub trait DownloadEventSink: Send + Sync {
     fn emit_download_progress(&self, payload: DownloadProgressPayload);
 }
 
+#[derive(Debug, Clone)]
+struct ActiveDownloadJob {
+    track: TrackMetadata,
+    quality: String,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    status: String,
+    error: Option<String>,
+    pause_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    ext: String,
+}
+
+impl ActiveDownloadJob {
+    fn to_queue_item(&self) -> DownloadQueueItem {
+        DownloadQueueItem {
+            video_id: self.track.video_id.clone(),
+            title: self.track.title.clone(),
+            artist: self.track.artist.clone(),
+            thumbnail_url: self.track.thumbnail_url.clone(),
+            quality: self.quality.clone(),
+            downloaded_bytes: self.downloaded_bytes,
+            total_bytes: self.total_bytes,
+            status: self.status.clone(),
+            error: self.error.clone(),
+        }
+    }
+}
+
 /// Manages explicit user-initiated offline audio downloads and SQLite indexing.
 pub struct DownloadManager {
     pool: SqlitePool,
@@ -33,6 +65,7 @@ pub struct DownloadManager {
     http: reqwest::Client,
     sink: Arc<dyn DownloadEventSink>,
     download_dir: PathBuf,
+    jobs: Arc<Mutex<HashMap<String, ActiveDownloadJob>>>,
 }
 
 impl DownloadManager {
@@ -43,13 +76,36 @@ impl DownloadManager {
         download_dir: PathBuf,
     ) -> Result<Self, AppError> {
         std::fs::create_dir_all(&download_dir)?;
+        let http = reqwest::Client::builder()
+            .user_agent("Nocturne/0.1.0")
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Ok(Self {
             pool,
             extractor,
-            http: reqwest::Client::new(),
+            http,
             sink,
             download_dir,
+            jobs: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    fn update_job(&self, video_id: &str, f: impl FnOnce(&mut ActiveDownloadJob)) {
+        if let Ok(mut guard) = self.jobs.lock() {
+            if let Some(job) = guard.get_mut(video_id) {
+                f(job);
+            }
+        }
+    }
+
+    /// Verifies that `download_dir` exists and is writable before starting a download.
+    pub fn preflight_check(&self) -> Result<(), AppError> {
+        std::fs::create_dir_all(&self.download_dir)?;
+        let probe = self.download_dir.join(".nocturne_write_probe");
+        std::fs::write(&probe, b"ok")?;
+        let _ = std::fs::remove_file(&probe);
+        Ok(())
     }
 
     /// Returns the configured offline downloads directory path.
@@ -64,47 +120,269 @@ impl DownloadManager {
         track: &TrackMetadata,
         quality: &str,
     ) -> Result<OfflineTrackEntry, AppError> {
-        let stream = self.extractor.resolve_stream(&track.video_id, quality).await?;
-        let ext = if stream.format.is_empty() {
-            "webm".to_string()
-        } else {
-            stream.format.clone()
-        };
-        let target_path = self.download_dir.join(format!("{}.{}", track.video_id, ext));
+        self.preflight_check()?;
 
-        let file_size_bytes = if PathBuf::from(&stream.url).exists() {
-            std::fs::copy(&stream.url, &target_path)?;
-            std::fs::metadata(&target_path)?.len()
-        } else {
-            let mut resp = self.http.get(&stream.url).send().await?;
-            if !resp.status().is_success() {
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut guard) = self.jobs.lock() {
+            guard.insert(
+                track.video_id.clone(),
+                ActiveDownloadJob {
+                    track: track.clone(),
+                    quality: quality.to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    status: "downloading".to_string(),
+                    error: None,
+                    pause_flag: Arc::clone(&pause_flag),
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    notify: Arc::clone(&notify),
+                    ext: "webm".to_string(),
+                },
+            );
+        }
+
+        let stream = match self
+            .extractor
+            .resolve_stream(&track.video_id, quality)
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                self.update_job(&track.video_id, |job| {
+                    job.status = "failed".to_string();
+                    job.error = Some(msg.clone());
+                });
                 self.sink.emit_download_progress(DownloadProgressPayload {
                     video_id: track.video_id.clone(),
                     downloaded_bytes: 0,
                     total_bytes: None,
                     status: "failed".to_string(),
                 });
-                return Err(AppError::Extraction(format!(
+                return Err(err);
+            }
+        };
+
+        let ext = if stream.format.is_empty() {
+            "webm".to_string()
+        } else {
+            stream.format.clone()
+        };
+        self.update_job(&track.video_id, |job| {
+            job.ext = ext.clone();
+        });
+
+        let target_path = self
+            .download_dir
+            .join(format!("{}.{}", track.video_id, ext));
+        let part_path = self
+            .download_dir
+            .join(format!("{}.{}.part", track.video_id, ext));
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            self.update_job(&track.video_id, |job| {
+                job.status = "cancelled".to_string();
+                job.error = None;
+            });
+            self.sink.emit_download_progress(DownloadProgressPayload {
+                video_id: track.video_id.clone(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                status: "cancelled".to_string(),
+            });
+            return Err(AppError::Extraction("Download cancelled".to_string()));
+        }
+
+        let file_size_bytes = if PathBuf::from(&stream.url).exists() {
+            std::fs::copy(&stream.url, &part_path)?;
+            std::fs::rename(&part_path, &target_path)?;
+            std::fs::metadata(&target_path)?.len()
+        } else {
+            let existing_len = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let mut req = self.http.get(&stream.url);
+            if existing_len > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+            }
+            let mut resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.update_job(&track.video_id, |job| {
+                        job.status = "failed".to_string();
+                        job.error = Some(msg);
+                    });
+                    self.sink.emit_download_progress(DownloadProgressPayload {
+                        video_id: track.video_id.clone(),
+                        downloaded_bytes: existing_len,
+                        total_bytes: None,
+                        status: "failed".to_string(),
+                    });
+                    return Err(err.into());
+                }
+            };
+
+            if !resp.status().is_success() {
+                let err_msg = format!(
                     "Download HTTP error {} for {}",
                     resp.status(),
                     track.video_id
-                )));
+                );
+                self.update_job(&track.video_id, |job| {
+                    job.status = "failed".to_string();
+                    job.error = Some(err_msg.clone());
+                });
+                self.sink.emit_download_progress(DownloadProgressPayload {
+                    video_id: track.video_id.clone(),
+                    downloaded_bytes: existing_len,
+                    total_bytes: None,
+                    status: "failed".to_string(),
+                });
+                return Err(AppError::Extraction(err_msg));
             }
-            let total_bytes = resp.content_length();
-            let mut file = tokio::fs::File::create(&target_path).await?;
-            let mut downloaded = 0u64;
 
-            while let Some(chunk) = resp.chunk().await? {
-                file.write_all(&chunk).await?;
-                downloaded = downloaded.saturating_add(chunk.len() as u64);
+            let is_partial =
+                resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
+            let total_bytes = if is_partial {
+                resp.content_length()
+                    .map(|rem| rem.saturating_add(existing_len))
+            } else {
+                resp.content_length()
+            };
+            let mut downloaded = if is_partial { existing_len } else { 0 };
+            let mut file = if is_partial {
+                tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&part_path)
+                    .await?
+            } else {
+                tokio::fs::File::create(&part_path).await?
+            };
+
+            self.update_job(&track.video_id, |job| {
+                job.downloaded_bytes = downloaded;
+                job.total_bytes = total_bytes;
+            });
+
+            enum InterruptKind {
+                Paused,
+                Cancelled,
+            }
+
+            let mut interrupted: Option<InterruptKind> = None;
+            let write_res: Result<(), AppError> = async {
+                loop {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        interrupted = Some(InterruptKind::Cancelled);
+                        break;
+                    }
+                    if pause_flag.load(Ordering::SeqCst) {
+                        interrupted = Some(InterruptKind::Paused);
+                        break;
+                    }
+                    let chunk_opt = tokio::select! {
+                        biased;
+                        _ = notify.notified() => {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                interrupted = Some(InterruptKind::Cancelled);
+                                break;
+                            }
+                            if pause_flag.load(Ordering::SeqCst) {
+                                interrupted = Some(InterruptKind::Paused);
+                                break;
+                            }
+                            continue;
+                        }
+                        res = resp.chunk() => res?,
+                    };
+                    let Some(chunk) = chunk_opt else {
+                        break;
+                    };
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        interrupted = Some(InterruptKind::Cancelled);
+                        break;
+                    }
+                    file.write_all(&chunk).await?;
+                    downloaded = downloaded.saturating_add(chunk.len() as u64);
+                    self.update_job(&track.video_id, |job| {
+                        job.downloaded_bytes = downloaded;
+                        job.total_bytes = total_bytes;
+                    });
+                    self.sink.emit_download_progress(DownloadProgressPayload {
+                        video_id: track.video_id.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes,
+                        status: "downloading".to_string(),
+                    });
+                    if pause_flag.load(Ordering::SeqCst) {
+                        interrupted = Some(InterruptKind::Paused);
+                        break;
+                    }
+                }
+                file.flush().await?;
+                Ok(())
+            }
+            .await;
+
+            if let Some(kind) = interrupted {
+                drop(file);
+                match kind {
+                    InterruptKind::Cancelled => {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        self.update_job(&track.video_id, |job| {
+                            job.status = "cancelled".to_string();
+                            job.error = None;
+                        });
+                        self.sink.emit_download_progress(DownloadProgressPayload {
+                            video_id: track.video_id.clone(),
+                            downloaded_bytes: downloaded,
+                            total_bytes,
+                            status: "cancelled".to_string(),
+                        });
+                        return Err(AppError::Extraction("Download cancelled".to_string()));
+                    }
+                    InterruptKind::Paused => {
+                        self.update_job(&track.video_id, |job| {
+                            job.status = "paused".to_string();
+                            job.downloaded_bytes = downloaded;
+                            job.total_bytes = total_bytes;
+                            job.error = None;
+                        });
+                        self.sink.emit_download_progress(DownloadProgressPayload {
+                            video_id: track.video_id.clone(),
+                            downloaded_bytes: downloaded,
+                            total_bytes,
+                            status: "paused".to_string(),
+                        });
+                        return Err(AppError::Extraction("Download paused".to_string()));
+                    }
+                }
+            }
+
+            if let Err(err) = write_res {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                let msg = err.to_string();
+                self.update_job(&track.video_id, |job| {
+                    job.status = "failed".to_string();
+                    job.error = Some(msg);
+                });
                 self.sink.emit_download_progress(DownloadProgressPayload {
                     video_id: track.video_id.clone(),
                     downloaded_bytes: downloaded,
                     total_bytes,
-                    status: "downloading".to_string(),
+                    status: "failed".to_string(),
                 });
+                return Err(err);
             }
-            file.flush().await?;
+            drop(file);
+            tokio::fs::rename(&part_path, &target_path).await?;
             downloaded
         };
 
@@ -134,6 +412,13 @@ impl DownloadManager {
         .execute(&self.pool)
         .await?;
 
+        self.update_job(&track.video_id, |job| {
+            job.status = "completed".to_string();
+            job.downloaded_bytes = file_size_bytes;
+            job.total_bytes = Some(file_size_bytes);
+            job.error = None;
+        });
+
         self.sink.emit_download_progress(DownloadProgressPayload {
             video_id: track.video_id.clone(),
             downloaded_bytes: file_size_bytes,
@@ -160,11 +445,128 @@ impl DownloadManager {
         tracks: &[TrackMetadata],
         quality: &str,
     ) -> Result<Vec<OfflineTrackEntry>, AppError> {
+        if let Ok(mut guard) = self.jobs.lock() {
+            for track in tracks {
+                guard
+                    .entry(track.video_id.clone())
+                    .or_insert_with(|| ActiveDownloadJob {
+                        track: track.clone(),
+                        quality: quality.to_string(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        status: "queued".to_string(),
+                        error: None,
+                        pause_flag: Arc::new(AtomicBool::new(false)),
+                        cancel_flag: Arc::new(AtomicBool::new(false)),
+                        notify: Arc::new(tokio::sync::Notify::new()),
+                        ext: "webm".to_string(),
+                    });
+            }
+        }
         let mut results = Vec::with_capacity(tracks.len());
         for track in tracks {
-            results.push(self.download_track(track, quality).await?);
+            match self.download_track(track, quality).await {
+                Ok(entry) => results.push(entry),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("Download cancelled") || msg.contains("Download paused") {
+                        return Err(err);
+                    }
+                    return Err(err);
+                }
+            }
         }
         Ok(results)
+    }
+
+    /// Signals an active download to pause, preserving its `.part` file for HTTP Range resume.
+    pub fn pause_download(&self, video_id: &str) -> Result<(), AppError> {
+        let guard = self
+            .jobs
+            .lock()
+            .map_err(|e| AppError::Extraction(format!("Download queue lock poisoned: {e}")))?;
+        if let Some(job) = guard.get(video_id) {
+            job.pause_flag.store(true, Ordering::SeqCst);
+            job.notify.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// Signals an active download to cancel, or removes `.part` immediately if paused/failed.
+    pub fn cancel_download(&self, video_id: &str) -> Result<(), AppError> {
+        let mut part_to_remove: Option<PathBuf> = None;
+        let mut emit_cancelled = None;
+        {
+            let mut guard = self
+                .jobs
+                .lock()
+                .map_err(|e| AppError::Extraction(format!("Download queue lock poisoned: {e}")))?;
+            if let Some(job) = guard.get_mut(video_id) {
+                job.cancel_flag.store(true, Ordering::SeqCst);
+                job.notify.notify_waiters();
+                if job.status != "downloading" {
+                    part_to_remove = Some(
+                        self.download_dir
+                            .join(format!("{}.{}.part", video_id, job.ext)),
+                    );
+                    job.status = "cancelled".to_string();
+                    job.error = None;
+                    emit_cancelled = Some(DownloadProgressPayload {
+                        video_id: video_id.to_string(),
+                        downloaded_bytes: job.downloaded_bytes,
+                        total_bytes: job.total_bytes,
+                        status: "cancelled".to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(path) = part_to_remove {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(payload) = emit_cancelled {
+            self.sink.emit_download_progress(payload);
+        }
+        Ok(())
+    }
+
+    /// Resumes a paused download from its `.part` file using HTTP Range requests.
+    pub async fn resume_download(&self, video_id: &str) -> Result<OfflineTrackEntry, AppError> {
+        let (track, quality) = {
+            let guard = self
+                .jobs
+                .lock()
+                .map_err(|e| AppError::Extraction(format!("Download queue lock poisoned: {e}")))?;
+            let job = guard.get(video_id).ok_or_else(|| {
+                AppError::Extraction(format!("No download job found for {video_id}"))
+            })?;
+            (job.track.clone(), job.quality.clone())
+        };
+        self.download_track(&track, &quality).await
+    }
+
+    /// Retries a failed or cancelled download job.
+    pub async fn retry_download(&self, video_id: &str) -> Result<OfflineTrackEntry, AppError> {
+        self.resume_download(video_id).await
+    }
+
+    /// Returns a snapshot of all tracked download queue items.
+    pub fn list_download_queue(&self) -> Vec<DownloadQueueItem> {
+        let Ok(guard) = self.jobs.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<DownloadQueueItem> = guard
+            .values()
+            .map(ActiveDownloadJob::to_queue_item)
+            .collect();
+        items.sort_by(|a, b| a.title.cmp(&b.title).then(a.video_id.cmp(&b.video_id)));
+        items
+    }
+
+    /// Removes completed and cancelled jobs from the in-memory download queue.
+    pub fn clear_finished_downloads(&self) {
+        if let Ok(mut guard) = self.jobs.lock() {
+            guard.retain(|_, job| job.status != "completed" && job.status != "cancelled");
+        }
     }
 
     /// Lists all downloaded offline tracks from SQLite.
@@ -234,7 +636,11 @@ mod tests {
 
     #[async_trait]
     impl PrimaryStreamProvider for LocalHttpPrimary {
-        async fn fetch_stream(&self, video_id: &str, _quality: &str) -> Result<StreamInfo, AppError> {
+        async fn fetch_stream(
+            &self,
+            video_id: &str,
+            _quality: &str,
+        ) -> Result<StreamInfo, AppError> {
             Ok(StreamInfo {
                 video_id: video_id.to_string(),
                 url: self.url.clone(),
@@ -242,6 +648,7 @@ mod tests {
                 perceptual_loudness_db: None,
                 source: StreamSource::Rustypipe,
                 expires_at_unix: 0,
+                user_agent: None,
             })
         }
     }
@@ -250,7 +657,11 @@ mod tests {
 
     #[async_trait]
     impl FallbackStreamProvider for UnusedFallback {
-        async fn fetch_stream(&self, _video_id: &str, _quality: &str) -> Result<StreamInfo, AppError> {
+        async fn fetch_stream(
+            &self,
+            _video_id: &str,
+            _quality: &str,
+        ) -> Result<StreamInfo, AppError> {
             Err(AppError::Extraction("unused".to_string()))
         }
     }
@@ -322,5 +733,243 @@ mod tests {
 
         let events = sink.events.lock().unwrap().clone();
         assert_eq!(events.last().map(|e| e.status.as_str()), Some("completed"));
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_download_uses_http_range_206() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let part1 = b"NOCTURNE_PART_ONE_".to_vec();
+        let part2 = b"NOCTURNE_PART_TWO".to_vec();
+        let mut full_payload = part1.clone();
+        full_payload.extend_from_slice(&part2);
+        let total_len = full_payload.len();
+        let range_seen = Arc::new(Mutex::new(Option::<String>::None));
+        let range_seen_srv = Arc::clone(&range_seen);
+
+        let p1_srv = part1.clone();
+        let full_srv = full_payload.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            for req_idx in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 2048];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                    if req_idx == 0 {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&p1_srv).await;
+                        let _ = sock.flush().await;
+                        // Keep socket open briefly so pause_download can fire between chunks.
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        let _ = sock.shutdown().await;
+                    } else {
+                        let range_line = req_text
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                            .map(|l| l.trim().to_string());
+                        *range_seen_srv.lock().unwrap() = range_line.clone();
+                        let offset = range_line
+                            .as_deref()
+                            .and_then(|l| l.split("bytes=").nth(1))
+                            .and_then(|r| r.split('-').next())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let rem = &full_srv[offset..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                            rem.len(),
+                            offset,
+                            total_len - 1,
+                            total_len
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(rem).await;
+                        let _ = sock.flush().await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let pool = init_db(&dir.path().join("dl_pause.db")).await.unwrap();
+        let extractor = Arc::new(DualTierExtractor::new(
+            Arc::new(LocalHttpPrimary {
+                url: format!("http://{addr}/audio.opus"),
+            }),
+            Arc::new(UnusedFallback),
+            Arc::new(MemoryStreamCache::new()),
+            None,
+        ));
+        let sink = Arc::new(RecordingDownloadSink::default());
+        let manager = Arc::new(
+            DownloadManager::new(pool, extractor, sink.clone(), dir.path().join("offline"))
+                .unwrap(),
+        );
+        let track = TrackMetadata {
+            video_id: "dl_pause_1".to_string(),
+            title: "Paused Song".to_string(),
+            artist: "Nocturne".to_string(),
+            album: None,
+            duration_sec: 90,
+            thumbnail_url: String::new(),
+        };
+
+        let mgr_pause = Arc::clone(&manager);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = mgr_pause.pause_download("dl_pause_1");
+        });
+
+        let first_res = manager.download_track(&track, "opus_160").await;
+        assert!(first_res.is_err());
+
+        let part_file = dir.path().join("offline").join("dl_pause_1.opus.part");
+        assert!(part_file.exists(), ".part file should remain after pause");
+        let queue_paused = manager.list_download_queue();
+        assert_eq!(queue_paused.len(), 1);
+        assert_eq!(queue_paused[0].status, "paused");
+
+        let resumed = manager.resume_download("dl_pause_1").await.unwrap();
+        assert_eq!(resumed.file_size_bytes as usize, total_len);
+        assert_eq!(std::fs::read(&resumed.file_path).unwrap(), full_payload);
+        let expected_range = format!("bytes={}-", part1.len());
+        assert!(
+            range_seen
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|h| h.contains(&expected_range)),
+            "expected Range header {expected_range}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_download_removes_part_file_and_emits_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(b"PARTIAL").await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let pool = init_db(&dir.path().join("dl_cancel.db")).await.unwrap();
+        let extractor = Arc::new(DualTierExtractor::new(
+            Arc::new(LocalHttpPrimary {
+                url: format!("http://{addr}/audio.opus"),
+            }),
+            Arc::new(UnusedFallback),
+            Arc::new(MemoryStreamCache::new()),
+            None,
+        ));
+        let sink = Arc::new(RecordingDownloadSink::default());
+        let manager = Arc::new(
+            DownloadManager::new(pool, extractor, sink.clone(), dir.path().join("offline"))
+                .unwrap(),
+        );
+        let track = TrackMetadata {
+            video_id: "dl_cancel_1".to_string(),
+            title: "Cancel Song".to_string(),
+            artist: "Nocturne".to_string(),
+            album: None,
+            duration_sec: 90,
+            thumbnail_url: String::new(),
+        };
+
+        let mgr_cancel = Arc::clone(&manager);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = mgr_cancel.cancel_download("dl_cancel_1");
+        });
+
+        let res = manager.download_track(&track, "opus_160").await;
+        assert!(res.is_err());
+
+        let part_file = dir.path().join("offline").join("dl_cancel_1.opus.part");
+        assert!(
+            !part_file.exists(),
+            ".part file should be removed on cancel"
+        );
+        let events = sink.events.lock().unwrap().clone();
+        assert_eq!(events.last().map(|e| e.status.as_str()), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn retry_failed_download_succeeds_on_second_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_bytes = b"RETRY_OK_AUDIO_BYTES".to_vec();
+        let payload_srv = payload_bytes.clone();
+
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            for req_idx in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    if req_idx == 0 {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&payload_srv).await;
+                    }
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let pool = init_db(&dir.path().join("dl_retry.db")).await.unwrap();
+        let extractor = Arc::new(DualTierExtractor::new(
+            Arc::new(LocalHttpPrimary {
+                url: format!("http://{addr}/audio.opus"),
+            }),
+            Arc::new(UnusedFallback),
+            Arc::new(MemoryStreamCache::new()),
+            None,
+        ));
+        let sink = Arc::new(RecordingDownloadSink::default());
+        let manager =
+            DownloadManager::new(pool, extractor, sink.clone(), dir.path().join("offline"))
+                .unwrap();
+        let track = TrackMetadata {
+            video_id: "dl_retry_1".to_string(),
+            title: "Retry Song".to_string(),
+            artist: "Nocturne".to_string(),
+            album: None,
+            duration_sec: 120,
+            thumbnail_url: String::new(),
+        };
+
+        assert!(manager.download_track(&track, "opus_160").await.is_err());
+        let queue_failed = manager.list_download_queue();
+        assert_eq!(queue_failed[0].status, "failed");
+
+        let entry = manager.retry_download("dl_retry_1").await.unwrap();
+        assert_eq!(entry.file_size_bytes as usize, payload_bytes.len());
+        assert_eq!(manager.list_download_queue()[0].status, "completed");
     }
 }

@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend verification
+        run: npm run check
+
+      - name: Download Windows runtime binaries
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'src-tauri/binaries' | Out-Null
+
+          # 1. yt-dlp
+          Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile 'src-tauri/binaries/yt-dlp-x86_64-pc-windows-msvc.exe'
+
+          # 2. libmpv-2.dll (shinchiro mpv-winbuild-cmake)
+          $mpvHeaders = @{ 'User-Agent' = 'Nocturne-CI'; 'Authorization' = "Bearer $env:GITHUB_TOKEN" }
+          $mpvRelease = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers $mpvHeaders
+          $mpvAsset = $mpvRelease.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-(?!.*v3).*\.7z$' } | Select-Object -First 1
+          if (-not $mpvAsset) { throw 'Failed to locate mpv-dev-x86_64 archive in shinchiro release.' }
+          $mpvArchive = Join-Path $env:RUNNER_TEMP 'mpv-dev.7z'
+          Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpvArchive
+          7z e $mpvArchive libmpv-2.dll "-osrc-tauri/binaries" -y | Out-Null
+
+          # 3. rustypipe-botguard
+          $bgHeaders = @{ 'User-Agent' = 'Nocturne-CI' }
+          $bgRelease = Invoke-RestMethod -Uri 'https://codeberg.org/api/v1/repos/ThetaDev/rustypipe-botguard/releases/latest' -Headers $bgHeaders
+          $bgAsset = $bgRelease.assets | Where-Object { $_.name -match 'x86_64-pc-windows-msvc\.zip$' } | Select-Object -First 1
+          if (-not $bgAsset) { throw 'Failed to locate Windows rustypipe-botguard archive in Codeberg release.' }
+          $bgZip = Join-Path $env:RUNNER_TEMP 'botguard.zip'
+          $bgExtract = Join-Path $env:RUNNER_TEMP 'botguard'
+          Invoke-WebRequest -Uri $bgAsset.browser_download_url -OutFile $bgZip
+          Expand-Archive -Path $bgZip -DestinationPath $bgExtract -Force
+          $bgExe = Get-ChildItem -Path $bgExtract -Filter 'rustypipe-botguard.exe' -Recurse | Select-Object -First 1
+          if (-not $bgExe) { throw 'rustypipe-botguard.exe not found inside extracted archive.' }
+          Copy-Item -Path $bgExe.FullName -Destination 'src-tauri/binaries/rustypipe-botguard-x86_64-pc-windows-msvc.exe' -Force
+
+          # Verify all 3 required binaries are present and non-empty
+          $required = @(
+            'src-tauri/binaries/libmpv-2.dll',
+            'src-tauri/binaries/yt-dlp-x86_64-pc-windows-msvc.exe',
+            'src-tauri/binaries/rustypipe-botguard-x86_64-pc-windows-msvc.exe'
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file) -or (Get-Item $file).Length -le 0) {
+              throw "Missing or empty required runtime binary: $file"
+            }
+          }
+          Get-ChildItem 'src-tauri/binaries' | Select-Object Name, Length
+
+      - name: Build Tauri app & updater artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'Nocturne ${{ github.ref_name }}'
+          releaseBody: 'Automated Windows release & signed updater artifacts for Nocturne ${{ github.ref_name }}.'
+          releaseDraft: true
+          prerelease: false

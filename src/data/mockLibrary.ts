@@ -1,49 +1,19 @@
-export interface DemoTrack {
-  video_id: string;
-  title: string;
-  artist: string;
-  album: string;
-  year: number;
-  duration_sec: number;
-  date_added: string;
-  thumbnail_url: string;
-  liked: boolean;
-  offline: boolean;
-  accentColor: string;
-}
+import type {
+  DemoAlbum,
+  DemoArtist,
+  DemoLyricLine,
+  DemoPlaylist,
+  DemoTrack,
+} from '../types/nocturne';
 
-export interface DemoPlaylist {
-  id: string;
-  name: string;
-  description: string;
-  source: 'local' | 'ytm';
-  curator: string;
-  cover_url: string;
-  tracks: string[];
-}
-
-export interface DemoAlbum {
-  id: string;
-  title: string;
-  artist: string;
-  year: number;
-  kind: string;
-  cover_url: string;
-}
-
-export interface DemoArtist {
-  id: string;
-  name: string;
-  listeners: string;
-  verified: boolean;
-  avatar_url: string;
-}
-
-export interface DemoLyricLine {
-  start_time_ms: number;
-  end_time_ms: number;
-  text: string;
-}
+export type {
+  DemoAlbum,
+  DemoArtist,
+  DemoLyricLine,
+  DemoPlaylist,
+  DemoTrack,
+} from '../types/nocturne';
+export { formatTimeSec } from '../lib/format';
 
 function makeCoverSvg(label: string, c1: string, c2: string, circular = false): string {
   const safe = label.replace(/[<>&"']/g, '').slice(0, 14);
@@ -357,10 +327,3 @@ export const DEMO_ZEN_LYRICS: DemoLyricLine[] = [
     text: 'Just loops into a softer dream',
   },
 ];
-
-export function formatTimeSec(sec: number): string {
-  const clamped = Math.max(0, Math.floor(sec));
-  const mins = Math.floor(clamped / 60);
-  const secs = clamped % 60;
-  return `${mins}:${secs.toString().padStart(2, '0')}`;
-}

@@ -46,9 +46,7 @@ impl RichPresenceClient for DiscordIpcClient {
         let Some(client) = &mut self.client else {
             return Ok(());
         };
-        let act = activity::Activity::new()
-            .details(details)
-            .state(state);
+        let act = activity::Activity::new().details(details).state(state);
         if client.set_activity(act).is_err() {
             self.connected = false;
         }

@@ -4,7 +4,7 @@ import { App } from './App';
 import { computeLyricSweep } from './components/lyrics/InteractiveLyricLine';
 
 describe('Nocturne Stitch UI Integration', () => {
-  it('renders Nocturne branding, Home view pills, and switches across all 5 views', () => {
+  it('renders Nocturne branding, Home view pills, and switches across all 5 views', async () => {
     render(<App />);
 
     // 1. Home view & single-line controls
@@ -47,7 +47,9 @@ describe('Nocturne Stitch UI Integration', () => {
 
     // 5. Settings Modal (interactive dropdown, cache clear, diagnostics drawer)
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    expect(screen.getByRole('dialog', { name: 'Nocturne Settings' })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('dialog', { name: 'Nocturne Settings' }, { timeout: 4000 }),
+    ).toBeInTheDocument();
     expect(screen.getByText('Nocturne Client')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Audio Stream Quality/i }));
     fireEvent.click(screen.getByRole('option', { name: /M4A 256 kbps/i }));
@@ -62,7 +64,7 @@ describe('Nocturne Stitch UI Integration', () => {
 
     // 6. Lyrics Focus View (Nocturne spindle, interactive lyrics)
     fireEvent.click(screen.getByTitle('Enter Zen Focus Lyrics Mode'));
-    expect(screen.getByText('Nocturne')).toBeInTheDocument();
+    expect(await screen.findByText('Back to Library', {}, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.getByText('Synced lyrics')).toBeInTheDocument();
     expect(screen.getByText('Back to Library')).toBeInTheDocument();
   }, 15_000);
@@ -72,5 +74,20 @@ describe('Nocturne Stitch UI Integration', () => {
     expect(activeSweepDuration).toBe(360);
     expect(words).toHaveLength(1);
     expect(words[0]).toHaveLength(4);
+  });
+
+  it('toggles Play/Pause when pressing Space even while a button or track row has focus', () => {
+    render(<App />);
+
+    const pauseBtn = screen.getByRole('button', { name: 'Pause' });
+    const playAllBtn = screen.getByRole('button', { name: /Play All/i });
+    playAllBtn.focus();
+    expect(pauseBtn).toBeInTheDocument();
+
+    fireEvent.keyDown(playAllBtn, { key: ' ', code: 'Space' });
+    expect(screen.getByRole('button', { name: 'Play' })).toBeInTheDocument();
+
+    fireEvent.keyDown(document.body, { key: ' ', code: 'Space' });
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
   });
 });

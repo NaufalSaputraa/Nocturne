@@ -1,2 +1,9 @@
+pub mod aac;
+pub mod dsp;
 pub mod engine;
+pub mod hybrid;
+pub mod mp4_index;
+pub mod native_engine;
+pub mod spectrum;
+pub mod spool;
 pub mod worker;

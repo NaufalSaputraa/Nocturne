@@ -1,33 +1,52 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { LazyMotion, MotionConfig, domAnimation } from 'framer-motion';
+import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
+import { useNetworkStatus } from './hooks/useNetworkStatus';
+import { useSleepTimer } from './hooks/useSleepTimer';
+import { useTauriEventBridge } from './hooks/useTauriEventBridge';
+import { usePlaybackActions } from './hooks/usePlaybackActions';
+import { useLibraryActions } from './hooks/useLibraryActions';
+import { useTrackEffects } from './hooks/useTrackEffects';
+import { useAppSideEffects } from './hooks/useAppSideEffects';
+import { isTauriRuntime, tauriApi } from './lib/tauri';
 import {
-  computeClockTimeMs,
-  getClockAnchor,
-  resetClockAnchorForSeek,
-  setClockAnchor,
-} from './hooks/usePlaybackClock';
+  buildDemoSmartPlaylists,
+  buildInitialStreak,
+  DEMO_ID_SET,
+  EMPTY_TRACK,
+  extractYoutubeVideoId,
+  mapSmartPlaylists,
+} from './lib/appHelpers';
 import {
-  isTauriRuntime,
-  subscribeTauriEvents,
-  tauriApi,
-} from './lib/tauri';
+  AiTrackFilterWatcher,
+  ScrobbleWatcher,
+  SleepTimerEndWatcher,
+  SponsorBlockWatcher,
+} from './components/watchers/PlaybackWatchers';
+import { ErrorBoundary } from './components/ui/ErrorBoundary';
+import { AppBanners } from './components/layout/AppBanners';
+import { AppModalHost } from './components/layout/AppModalHost';
+import { MainContentRouter } from './components/layout/MainContentRouter';
+import { ZenLyricsShell } from './components/layout/ZenLyricsShell';
+import { THEME_PRESETS, type ThemePresetId } from './lib/colorExtract';
 import { Titlebar } from './components/layout/Titlebar';
 import { Sidebar, type NavSection } from './components/layout/Sidebar';
 import { RightPanel } from './components/layout/RightPanel';
 import { PlayerDock } from './components/layout/PlayerDock';
-import { HomeView } from './views/HomeView';
-import { SearchView } from './views/SearchView';
-import { PlaylistDetailView } from './views/PlaylistDetailView';
-import { ZenLyricsView } from './views/ZenLyricsView';
-import {
-  SettingsModal,
-  type NocturneSettings,
-  type SettingsTab,
+import type {
+  NocturneSettings,
+  SettingsTab,
 } from './components/modals/SettingsModal';
-import { TrackDetailModal } from './components/modals/TrackDetailModal';
-import type { SearchResult } from './types/nocturne';
+import type { ToastItem } from './components/ui/ToastContainer';
+import type { TrackContextMenuState } from './components/ui/TrackContextMenu';
+import { DEFAULT_EQ_GAINS, useNocturneStore } from './store/useNocturneStore';
+import type {
+  DownloadQueueItem,
+  ErrorDiagnosis,
+  ListeningStreakSummary,
+  SearchResult,
+} from './types/nocturne';
 import {
-  DEMO_ALBUMS,
-  DEMO_ARTISTS,
   DEMO_PLAYLISTS,
   DEMO_TRACKS,
   DEMO_ZEN_LYRICS,
@@ -50,20 +69,6 @@ function routesEqual(a: ActiveRoute, b: ActiveRoute): boolean {
   return true;
 }
 
-const EMPTY_TRACK: DemoTrack = {
-  video_id: '',
-  title: 'No track selected',
-  artist: 'Search YouTube Music to play',
-  album: '',
-  year: new Date().getFullYear(),
-  date_added: '',
-  duration_sec: 0,
-  thumbnail_url: '',
-  accentColor: '#F43F5E',
-  liked: false,
-  offline: false,
-};
-
 export function App() {
   const inTauri = isTauriRuntime();
   const [tracks, setTracks] = useState<DemoTrack[]>(() => (inTauri ? [] : DEMO_TRACKS));
@@ -75,20 +80,39 @@ export function App() {
   ]);
   const [historyIdx, setHistoryIdx] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
-  const [showRightPanel, setShowRightPanel] = useState(true);
+  const [showRightPanel, setShowRightPanel] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
   const [rightPanelTab, setRightPanelTab] = useState<'queue' | 'lyrics'>('queue');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('nocturne:sidebarCollapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('audio');
   const [inspectedTrack, setInspectedTrack] = useState<DemoTrack | null>(null);
   const [remoteSearchResult, setRemoteSearchResult] = useState<SearchResult | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [ipcError, setIpcError] = useState<string | null>(null);
+  const [ipcDiagnosis, setIpcDiagnosis] = useState<ErrorDiagnosis | null>(null);
   const [bannerSaved, setBannerSaved] = useState(false);
+  const [removedPlaylistTrackBackup, setRemovedPlaylistTrackBackup] = useState<{
+    playlistId: string;
+    track: DemoTrack;
+    index: number;
+  } | null>(null);
 
   const [activeTrackId, setActiveTrackId] = useState<string>(() =>
     inTauri ? '' : DEMO_TRACKS[0].video_id,
   );
+  const [trendingTracks, setTrendingTracks] = useState<DemoTrack[]>([]);
+  const [exploreTracks, setExploreTracks] = useState<DemoTrack[]>([]);
   const [playHistoryIds, setPlayHistoryIds] = useState<string[]>(() =>
     inTauri ? [] : [DEMO_TRACKS[0].video_id, DEMO_TRACKS[1].video_id],
   );
@@ -97,7 +121,7 @@ export function App() {
   );
   const [clearedQueueBackup, setClearedQueueBackup] = useState<string[] | null>(null);
   const [isPlaying, setIsPlaying] = useState(() => !inTauri);
-  const [currentTimeMs, setCurrentTimeMs] = useState(() => (inTauri ? 0 : 84_000));
+  const [backendDurationMs, setBackendDurationMs] = useState(0);
   const [shuffle, setShuffle] = useState(false);
   const [repeatMode, setRepeatMode] = useState<'off' | 'all' | 'one'>('all');
   const [autoplayEnabled, setAutoplayEnabled] = useState(true);
@@ -107,9 +131,31 @@ export function App() {
   const [lyricsLines, setLyricsLines] = useState<DemoLyricLine[]>(() =>
     inTauri ? [] : DEMO_ZEN_LYRICS,
   );
-  const [lyricSource, setLyricSource] = useState<'LRCLIB' | 'YouTube Music' | 'None'>(() =>
-    inTauri ? 'None' : 'LRCLIB',
+  const [isLoadingLyrics, setIsLoadingLyrics] = useState(false);
+  const [lyricSource, setLyricSource] = useState<
+    'BetterLyrics' | 'LyricsPlus' | 'LRCLIB' | 'YouTube Music' | 'None'
+  >(() => (inTauri ? 'None' : 'LRCLIB'));
+  const [detectedIntroMs, setDetectedIntroMs] = useState<number | null>(null);
+  const [isSwitchingLyricSource, setIsSwitchingLyricSource] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [streak, setStreak] = useState<ListeningStreakSummary>(() =>
+    buildInitialStreak(!inTauri),
   );
+  const [streakIgniting, setStreakIgniting] = useState(false);
+  const [smartPlaylists, setSmartPlaylists] = useState<DemoPlaylist[]>(() =>
+    inTauri ? [] : buildDemoSmartPlaylists(),
+  );
+  const [contextMenu, setContextMenu] = useState<TrackContextMenuState | null>(null);
+  const [isImportingPlaylist, setIsImportingPlaylist] = useState(false);
+  const [playlistDlProgress, setPlaylistDlProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
+  const [downloadQueue, setDownloadQueue] = useState<DownloadQueueItem[]>([]);
+
+  const setStoreSpeed = useNocturneStore((s) => s.setPlaybackSpeed);
+  const setStoreEqGains = useNocturneStore((s) => s.setEqGains);
 
   const [settings, setSettings] = useState<NocturneSettings>({
     audioQuality: 'auto',
@@ -122,103 +168,201 @@ export function App() {
     preferYtdlp: false,
     closeToTray: false,
     ytmConnected: !inTauri,
+    playbackSpeed: 1.0,
+    eqGains: [...DEFAULT_EQ_GAINS],
+    audioEngine: 'native',
+    adaptiveAccent: (() => {
+      try {
+        const v = localStorage.getItem('nocturne:adaptiveAccent');
+        return v === null ? true : v === 'true';
+      } catch {
+        return true;
+      }
+    })(),
+    themePreset: (() => {
+      try {
+        const v = localStorage.getItem('nocturne:themePreset') as ThemePresetId | null;
+        return v && v in THEME_PRESETS ? v : 'adaptive-tonal';
+      } catch {
+        return 'adaptive-tonal';
+      }
+    })(),
+    ambientBackdrop: (() => {
+      try {
+        const v = localStorage.getItem('nocturne:ambientBackdrop');
+        return v === null ? true : v === 'true';
+      } catch {
+        return true;
+      }
+    })(),
+    dynamicGlass: (() => {
+      try {
+        const v = localStorage.getItem('nocturne:dynamicGlass');
+        return v === null ? true : v === 'true';
+      } catch {
+        return true;
+      }
+    })(),
+    excludeAiGenerated: (() => {
+      try {
+        return localStorage.getItem('nocturne:excludeAiGenerated') === 'true';
+      } catch {
+        return false;
+      }
+    })(),
+    sponsorBlockAutoSkip: (() => {
+      try {
+        return localStorage.getItem('nocturne:sponsorBlockAutoSkip') === 'true';
+      } catch {
+        return false;
+      }
+    })(),
+    scrobbleConfig: (() => {
+      try {
+        const raw = localStorage.getItem('nocturne:scrobbleConfig');
+        return raw ? (JSON.parse(raw) as NocturneSettings['scrobbleConfig']) : undefined;
+      } catch {
+        return undefined;
+      }
+    })(),
+    layoutDensity: (() => {
+      try {
+        return localStorage.getItem('nocturne:layoutDensity') === 'compact'
+          ? 'compact'
+          : 'comfortable';
+      } catch {
+        return 'comfortable';
+      }
+    })(),
   });
 
+  const showToast = useCallback((message: string, kind: 'success' | 'info' = 'success') => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-2), { id, message, kind }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 2600);
+  }, []);
+
+  const reportIpcError = useCallback((err: unknown) => {
+    const raw = String(err);
+    setIpcError(raw);
+    setIpcDiagnosis(null);
+    if (isTauriRuntime()) {
+      void tauriApi.diagnoseErrorMessage(raw).then((diag) => {
+        if (diag) setIpcDiagnosis(diag);
+      });
+    }
+  }, []);
+
   const route = history[historyIdx];
+  const isOnline = useNetworkStatus();
+
+  const pauseFromSleepTimer = useCallback(() => {
+    setIsPlaying(false);
+    void tauriApi.togglePlayback().catch(reportIpcError);
+  }, [reportIpcError]);
+
+  const {
+    sleepTimerChoice,
+    setSleepTimerChoice,
+    sleepTimerLabel,
+    applySleepTimer,
+  } = useSleepTimer({
+    onPausePlayback: pauseFromSleepTimer,
+    onError: reportIpcError,
+    showToast,
+  });
+
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth < 1024) {
+        setShowRightPanel(false);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
   const currentTrack =
     tracks.find((t) => t.video_id === activeTrackId) ?? tracks[0] ?? EMPTY_TRACK;
-  const durationMs = currentTrack.duration_sec * 1000;
+  const durationMs =
+    backendDurationMs > 0 ? backendDurationMs : currentTrack.duration_sec * 1000;
 
-  const likedIdSet = new Set(tracks.filter((t) => t.liked).map((t) => t.video_id));
-  const offlineIdSet = new Set(tracks.filter((t) => t.offline).map((t) => t.video_id));
+  const updateLyricOffsetMs = useCallback(
+    (nextOffset: number) => {
+      setLyricOffsetMs(nextOffset);
+      if (!currentTrack.video_id) return;
+      try {
+        const raw = localStorage.getItem('nocturne_lyric_offsets_v1');
+        const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+        if (nextOffset === 0) {
+          delete map[currentTrack.video_id];
+        } else {
+          map[currentTrack.video_id] = nextOffset;
+        }
+        localStorage.setItem('nocturne_lyric_offsets_v1', JSON.stringify(map));
+      } catch {
+        // ignore storage quota errors
+      }
+    },
+    [currentTrack.video_id],
+  );
+
+  const likedIdSet = useMemo(
+    () => new Set(tracks.filter((t) => t.liked).map((t) => t.video_id)),
+    [tracks],
+  );
+  const offlineIdSet = useMemo(
+    () => new Set(tracks.filter((t) => t.offline).map((t) => t.video_id)),
+    [tracks],
+  );
   const liveInspectedTrack = inspectedTrack
     ? tracks.find((t) => t.video_id === inspectedTrack.video_id) ?? inspectedTrack
     : null;
 
-  useEffect(() => {
-    if (!inTauri || !currentTrack.video_id) {
-      if (inTauri) {
-        setLyricsLines([]);
-        setLyricSource('None');
-      }
-      return;
-    }
+  const skipSegmentsRef = useRef<{ startMs: number; endMs: number }[]>([]);
+  const lastSkippedKeyRef = useRef<string>('');
 
-    let cancelled = false;
-    setLyricsLines([]);
-    void tauriApi
-      .getSyncedLyrics(
-        currentTrack.video_id,
-        currentTrack.title,
-        currentTrack.artist,
-        currentTrack.duration_sec,
-      )
-      .then((payload) => {
-        if (cancelled || !payload) return;
-        setLyricsLines(payload.lines);
-        setLyricOffsetMs(payload.offset_ms);
-        setLyricSource(
-          payload.source === 'lrclib'
-            ? 'LRCLIB'
-            : payload.source === 'ytm'
-              ? 'YouTube Music'
-              : 'None',
-        );
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setLyricsLines([]);
-        setLyricSource('None');
-      });
+  const upsertTracks = useCallback((incoming: DemoTrack[]) => {
+    setTracks((prev) => {
+      const existingIds = new Set(prev.map((t) => t.video_id));
+      const additions = incoming.filter(
+        (t) =>
+          !existingIds.has(t.video_id) &&
+          (!inTauri || !DEMO_ID_SET.has(t.video_id)),
+      );
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+  }, [inTauri]);
 
-    return () => {
-      cancelled = true;
-    };
-  }, [
+  useTrackEffects({
     inTauri,
-    currentTrack.video_id,
-    currentTrack.title,
-    currentTrack.artist,
-    currentTrack.duration_sec,
-  ]);
+    isPlaying,
+    currentTrack,
+    route,
+    trendingCount: trendingTracks.length,
+    exploreCount: exploreTracks.length,
+    playHistoryCount: playHistoryIds.length,
+    skipSegmentsRef,
+    lastSkippedKeyRef,
+    setLyricsLines,
+    setLyricOffsetMs,
+    setLyricSource,
+    setIsLoadingLyrics,
+    setDetectedIntroMs,
+    setTrendingTracks,
+    setExploreTracks,
+    upsertTracks,
+  });
 
-  useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (!isTauriRuntime() || trimmed.length === 0) {
-      setRemoteSearchResult(null);
-      setIsSearching(false);
-      setSearchError(null);
-      return;
-    }
-
-    let cancelled = false;
-    setIsSearching(true);
-    setSearchError(null);
-
-    const timer = window.setTimeout(() => {
-      void tauriApi
-        .searchCatalog(trimmed)
-        .then((res) => {
-          if (cancelled) return;
-          setRemoteSearchResult(res);
-          setIsSearching(false);
-        })
-        .catch((err) => {
-          if (cancelled) return;
-          setSearchError(`YouTube Music search failed: ${String(err)}`);
-          setIsSearching(false);
-        });
-    }, 350);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [searchQuery]);
-
-  const queueTracks = queueIds
-    .map((id) => tracks.find((t) => t.video_id === id))
-    .filter((t): t is DemoTrack => Boolean(t));
+  const queueTracks = useMemo(
+    () =>
+      queueIds
+        .map((id) => tracks.find((t) => t.video_id === id))
+        .filter((t): t is DemoTrack => Boolean(t)),
+    [queueIds, tracks],
+  );
 
   const pushRoute = useCallback(
     (nextRoute: ActiveRoute) => {
@@ -230,443 +374,321 @@ export function App() {
     [history, historyIdx],
   );
 
-  // Hydrate SQLite session & subscribe to Rust backend events in Tauri runtime
-  useEffect(() => {
+  useTauriEventBridge({
+    inTauri,
+    tracks,
+    audioQuality: settings.audioQuality,
+    setTracks,
+    setPlaylists,
+    setSmartPlaylists,
+    setStreak,
+    setPlayHistoryIds,
+    setActiveTrackId,
+    setQueueIds,
+    setShuffle,
+    setRepeatMode,
+    setAutoplayEnabled,
+    setVolume,
+    setIsPlaying,
+    setBackendDurationMs,
+    setSettings,
+    setStoreSpeed,
+    setStoreEqGains,
+    setDownloadQueue,
+    setPlaylistDlProgress,
+    setIpcError,
+    setIpcDiagnosis,
+    upsertTracks,
+  });
+
+  const triggerStreakIgnition = useCallback(
+    (nextDays: number) => {
+      setStreakIgniting(true);
+      showToast(`Streak ${nextDays} days active!`);
+      window.setTimeout(() => setStreakIgniting(false), 1600);
+    },
+    [showToast],
+  );
+
+  const refreshStreakAndSmart = useCallback(async () => {
     if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-
-    void (async () => {
-      const [session, feed, liked, offline, dbPlaylists, persistedSettings, ytmStatus] =
-        await Promise.all([
-          tauriApi.restoreSession().catch(() => null),
-          tauriApi.getHomeFeed().catch(() => null),
-          tauriApi.listLikedSongs().catch(() => null),
-          tauriApi.listOfflineTracks().catch(() => null),
-          tauriApi.listPlaylists().catch(() => null),
-          tauriApi.getSettings().catch(() => null),
-          tauriApi.getYtmAccountStatus().catch(() => null),
-        ]);
-
-      if (persistedSettings || ytmStatus) {
-        setSettings((prev) => ({
-          ...prev,
-          ...(persistedSettings
-            ? {
-                audioQuality: persistedSettings.audio_quality,
-                normalizeVolume: persistedSettings.normalize_volume,
-                crossfadeSec: persistedSettings.crossfade_sec,
-                lruCachePath: persistedSettings.lru_cache_path,
-                lruLimitGb: persistedSettings.lru_limit_gb,
-                offlineDownloadsPath: persistedSettings.offline_downloads_path,
-                discordRpcEnabled: persistedSettings.discord_rpc_enabled,
-                preferYtdlp: persistedSettings.prefer_ytdlp,
-                closeToTray: persistedSettings.close_to_tray,
-              }
-            : {}),
-          ytmConnected: ytmStatus?.connected ?? prev.ytmConnected,
-        }));
-      }
-
-      const demoIdSet = new Set(DEMO_TRACKS.map((t) => t.video_id));
-      const likedSet = new Set(
-        (liked ?? []).filter((t) => !demoIdSet.has(t.video_id)).map((t) => t.video_id),
-      );
-      const offlineSet = new Set(
-        (offline ?? []).filter((t) => !demoIdSet.has(t.video_id)).map((t) => t.video_id),
-      );
-
-      const mergedMap = new Map<string, DemoTrack>();
-      const addTrack = (
-        t: {
-          video_id: string;
-          title: string;
-          artist: string;
-          album: string | null;
-          duration_sec: number;
-          thumbnail_url: string;
-        },
-        dateAdded = 'Today',
-      ) => {
-        if (!t.video_id || demoIdSet.has(t.video_id) || mergedMap.has(t.video_id)) return;
-        mergedMap.set(t.video_id, {
-          ...t,
-          album: t.album ?? 'Single',
-          year: new Date().getFullYear(),
-          date_added: dateAdded,
-          accentColor: '#F43F5E',
-          liked: likedSet.has(t.video_id),
-          offline: offlineSet.has(t.video_id),
-        });
-      };
-
-      for (const t of feed ?? []) addTrack(t, 'YouTube Music');
-      for (const t of liked ?? []) addTrack(t, 'Liked');
-      for (const t of offline ?? []) addTrack(t, 'Offline');
-      if (session?.current_track && !demoIdSet.has(session.current_track.video_id)) {
-        addTrack(session.current_track, 'Session');
-      }
-      for (const t of session?.queue ?? []) addTrack(t, 'Queue');
-
-      if (mergedMap.size > 0) {
-        setTracks(Array.from(mergedMap.values()));
-      }
-
-      if (dbPlaylists && dbPlaylists.length > 0) {
-        const fallbackCover = (feed?.[0] ?? liked?.[0])?.thumbnail_url ?? '';
-        setPlaylists(
-          dbPlaylists.map((p) => ({
-            id: String(p.id),
-            name: p.name,
-            description:
-              p.source === 'ytm'
-                ? 'Synced with your YouTube Music library.'
-                : 'Saved in your local library.',
-            source: p.source === 'ytm' ? 'ytm' : 'local',
-            curator: p.source === 'ytm' ? 'YouTube Music' : 'Local Library',
-            cover_url: fallbackCover,
-            tracks: [],
-          })),
-        );
-      }
-
-      if (session) {
-        if (session.current_track && !demoIdSet.has(session.current_track.video_id)) {
-          setActiveTrackId(session.current_track.video_id);
+    const [nextStreak, nextSmart] = await Promise.all([
+      tauriApi.getListeningStreak().catch(() => null),
+      tauriApi.getSmartPlaylists().catch(() => null),
+    ]);
+    if (nextStreak) {
+      setStreak((prev) => {
+        if (!prev.played_today && nextStreak.played_today && nextStreak.current_streak > 0) {
+          triggerStreakIgnition(nextStreak.current_streak);
         }
-        setCurrentTimeMs(session.position_ms);
-        setShuffle(session.shuffle);
-        setRepeatMode(
-          session.repeat_mode === 'all' || session.repeat_mode === 'one'
-            ? session.repeat_mode
-            : 'off',
-        );
-        setAutoplayEnabled(session.autoplay_enabled);
-        setVolume(session.volume);
-        setIsPlaying(false);
-        setClockAnchor({
-          position_ms: session.position_ms,
-          duration_ms: (session.current_track?.duration_sec ?? 0) * 1000,
-          is_playing: false,
-          is_buffering: false,
-          server_ts_ms: Date.now(),
-        });
-      }
-
-      unlisten = await subscribeTauriEvents({
-        onPlaybackSync: (payload) => {
-          setClockAnchor(payload);
-          setIsPlaying(payload.is_playing);
-          setCurrentTimeMs(payload.position_ms);
-        },
-        onTrackChanged: (track) => {
-          if (!track) return;
-          setActiveTrackId(track.video_id);
-          setTracks((prev) =>
-            prev.some((t) => t.video_id === track.video_id)
-              ? prev
-              : [
-                  {
-                    ...track,
-                    album: track.album ?? 'Single',
-                    year: new Date().getFullYear(),
-                    date_added: 'Today',
-                    accentColor: '#F43F5E',
-                    liked: false,
-                    offline: false,
-                  },
-                  ...prev,
-                ],
-          );
-        },
-        onQueueUpdated: ({ queue }) => {
-          setQueueIds(queue.map((t) => t.video_id));
-        },
+        return nextStreak;
       });
-    })();
+    }
+    if (nextSmart) {
+      setSmartPlaylists(mapSmartPlaylists(nextSmart, ''));
+    }
+  }, [triggerStreakIgnition]);
 
-    return () => {
-      unlisten?.();
-    };
-  }, []);
-
-  // Smooth requestAnimationFrame clock: uses rAF anchor interpolation in Tauri runtime,
-  // and local preview clock in browser/Vitest mode.
-  useEffect(() => {
-    if (!isPlaying) return;
-    let frameId = 0;
-    let lastNow = performance.now();
-
-    const tick = (now: number) => {
-      if (isTauriRuntime()) {
-        setCurrentTimeMs(computeClockTimeMs(getClockAnchor(), now));
-      } else {
-        const dt = now - lastNow;
-        lastNow = now;
-        setCurrentTimeMs((prev) => {
-          const next = prev + dt;
-          return next >= durationMs ? 0 : next;
+  const recordTrackPlay = useCallback(
+    (videoId: string) => {
+      setPlayHistoryIds((prev) => [videoId, ...prev.filter((id) => id !== videoId)]);
+      if (!isTauriRuntime()) {
+        setStreak((prev) => {
+          if (prev.played_today) return prev;
+          const nextCount = prev.current_streak + 1;
+          const updated7 = prev.recent_7_days.map((d, idx) =>
+            idx === prev.recent_7_days.length - 1
+              ? { ...d, played: true, play_count: d.play_count + 1 }
+              : d,
+          );
+          triggerStreakIgnition(nextCount);
+          return {
+            ...prev,
+            current_streak: nextCount,
+            longest_streak: Math.max(prev.longest_streak, nextCount),
+            played_today: true,
+            at_risk: false,
+            total_active_days: prev.total_active_days + 1,
+            recent_7_days: updated7,
+          };
         });
       }
-      frameId = requestAnimationFrame(tick);
-    };
+    },
+    [triggerStreakIgnition],
+  );
 
-    frameId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frameId);
-  }, [isPlaying, durationMs]);
+  const {
+    syncQueueToBackend,
+    handlePlayTrack,
+    handlePlayAll,
+    handleAddToQueue,
+    handlePlayNext,
+    handleReorderQueue,
+    handleRemoveFromQueue,
+    handleSeek,
+    handleTogglePlay,
+    handleNext,
+    handlePrev,
+    handleSwitchLyricSource,
+  } = usePlaybackActions({
+    inTauri,
+    tracks,
+    currentTrack,
+    activeTrackId,
+    queueTracks,
+    durationMs,
+    setActiveTrackId,
+    setQueueIds,
+    setClearedQueueBackup,
+    setBackendDurationMs,
+    setIsPlaying,
+    setIsBuffering,
+    setLyricsLines,
+    setLyricOffsetMs,
+    setLyricSource,
+    setIsSwitchingLyricSource,
+    upsertTracks,
+    recordTrackPlay,
+    refreshStreakAndSmart,
+    reportIpcError,
+    showToast,
+  });
 
-  // Global keyboard shortcuts (Space, ArrowLeft/Right, M, L)
+  const {
+    refreshYtmLibrary,
+    handleToggleLike,
+    handleToggleOffline,
+    handlePauseDownload,
+    handleResumeDownload,
+    handleRetryDownload,
+    handleCancelDownload,
+    handleClearFinishedDownloads,
+    handleCreatePlaylist,
+    handleAddTrackToPlaylist,
+    handleRemoveTrackFromPlaylist,
+    handleImportSpotifyUrl,
+    handleSaveSettings,
+  } = useLibraryActions({
+    tracks,
+    playlists,
+    settings,
+    setTracks,
+    setPlaylists,
+    setDownloadQueue,
+    setRemovedPlaylistTrackBackup,
+    setIsImportingPlaylist,
+    setSettings,
+    setStoreSpeed,
+    setStoreEqGains,
+    upsertTracks,
+    pushRoute,
+    reportIpcError,
+  });
+
+  const handleNextRef = useRef<() => void>(handleNext);
+  const handlePrevRef = useRef<() => void>(handlePrev);
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName.toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select' || settingsOpen) {
-        return;
-      }
-      if (e.code === 'Space') {
-        if (target?.closest('button, [role="button"], [role="slider"], a')) return;
-        e.preventDefault();
-        setIsPlaying((p) => !p);
-        void tauriApi.togglePlayback().catch((err) => setIpcError(String(err)));
-      } else if (e.key === 'ArrowRight') {
-        if (target?.closest('[role="slider"], input[type="range"]')) return;
-        e.preventDefault();
-        const nextPos = Math.min(durationMs, currentTimeMs + 5_000);
-        setCurrentTimeMs(nextPos);
-        resetClockAnchorForSeek(nextPos);
-        void tauriApi.seekTo(nextPos).catch((err) => setIpcError(String(err)));
-      } else if (e.key === 'ArrowLeft') {
-        if (target?.closest('[role="slider"], input[type="range"]')) return;
-        e.preventDefault();
-        const nextPos = Math.max(0, currentTimeMs - 5_000);
-        setCurrentTimeMs(nextPos);
-        resetClockAnchorForSeek(nextPos);
-        void tauriApi.seekTo(nextPos).catch((err) => setIpcError(String(err)));
-      } else if (e.key.toLowerCase() === 'm') {
-        setMuted((m) => {
-          const next = !m;
-          void tauriApi.setVolume(next ? 0 : volume).catch((err) => setIpcError(String(err)));
-          return next;
-        });
-      } else if (e.key.toLowerCase() === 'l') {
-        if (route.kind === 'lyrics') {
-          if (historyIdx > 0) setHistoryIdx(historyIdx - 1);
-        } else {
-          pushRoute({ kind: 'lyrics' });
+    handleNextRef.current = handleNext;
+    handlePrevRef.current = handlePrev;
+  }, [handleNext, handlePrev]);
+
+  useAppSideEffects({
+    searchQuery,
+    settings,
+    sidebarCollapsed,
+    currentTrack,
+    queueTracks,
+    isPlaying,
+    handleNextRef,
+    handlePrevRef,
+    setIsSearching,
+    setSearchError,
+    setRemoteSearchResult,
+    setIsPlaying,
+    reportIpcError,
+  });
+
+  const handleToggleCommandPalette = useCallback(
+    () => setCommandPaletteOpen((v) => !v),
+    [],
+  );
+  const handleToggleSidebar = useCallback(
+    () => setSidebarCollapsed((v) => !v),
+    [],
+  );
+  const handleGoBack = useCallback(
+    () => setHistoryIdx((idx) => (idx > 0 ? idx - 1 : idx)),
+    [],
+  );
+  const handleOpenLyrics = useCallback(
+    () => pushRoute({ kind: 'lyrics' }),
+    [pushRoute],
+  );
+  const handleOpenShortcuts = useCallback(
+    () => setShortcutsOpen(true),
+    [],
+  );
+
+  useGlobalShortcuts({
+    durationMs,
+    volume,
+    isLyricsRoute: route.kind === 'lyrics',
+    canGoBack: historyIdx > 0,
+    modalOpen:
+      settingsOpen || shortcutsOpen || commandPaletteOpen || Boolean(inspectedTrack),
+    onToggleCommandPalette: handleToggleCommandPalette,
+    onToggleSidebar: handleToggleSidebar,
+    onTogglePlayState: setIsPlaying,
+    onToggleMutedState: setMuted,
+    onGoBack: handleGoBack,
+    onOpenLyrics: handleOpenLyrics,
+    onOpenShortcuts: handleOpenShortcuts,
+    onNextRef: handleNextRef,
+    onPrevRef: handlePrevRef,
+    onError: reportIpcError,
+  });
+
+  const handleSearchSubmit = useCallback(async () => {
+    const trimmed = searchQuery.trim();
+    if (
+      trimmed.includes('open.spotify.com/playlist/') ||
+      trimmed.includes('open.spotify.com/album/')
+    ) {
+      await handleImportSpotifyUrl(trimmed);
+      return;
+    }
+    const ytId = extractYoutubeVideoId(trimmed);
+    if (ytId && isTauriRuntime()) {
+      try {
+        const res = await tauriApi.searchCatalog(ytId);
+        if (res) {
+          setRemoteSearchResult(res);
+          const match = res.songs.find((s) => s.video_id === ytId) ?? res.songs[0];
+          if (match) {
+            handlePlayTrack({
+              ...match,
+              album: match.album ?? 'Single',
+              year: new Date().getFullYear(),
+              date_added: 'Today',
+              accentColor: '#F43F5E',
+              liked: false,
+              offline: false,
+            });
+            return;
+          }
         }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentTimeMs, durationMs, historyIdx, pushRoute, route.kind, settingsOpen, volume]);
-
-  const recordTrackPlay = (videoId: string) => {
-    setPlayHistoryIds((prev) => [videoId, ...prev.filter((id) => id !== videoId)]);
-  };
-
-  const upsertTracks = (incoming: DemoTrack[]) => {
-    setTracks((prev) => {
-      const existingIds = new Set(prev.map((t) => t.video_id));
-      const additions = incoming.filter((t) => !existingIds.has(t.video_id));
-      return additions.length > 0 ? [...prev, ...additions] : prev;
-    });
-  };
-
-  const handlePlayTrack = (track: DemoTrack) => {
-    upsertTracks([track]);
-    setActiveTrackId(track.video_id);
-    recordTrackPlay(track.video_id);
-    setCurrentTimeMs(0);
-    setIsPlaying(true);
-    resetClockAnchorForSeek(0);
-    void tauriApi.playTrack(track);
-  };
-
-  const handlePlayAll = (list: DemoTrack[]) => {
-    if (list.length === 0) return;
-    upsertTracks(list);
-    setActiveTrackId(list[0].video_id);
-    recordTrackPlay(list[0].video_id);
-    setQueueIds(list.slice(1).map((t) => t.video_id));
-    setClearedQueueBackup(null);
-    setCurrentTimeMs(0);
-    setIsPlaying(true);
-    resetClockAnchorForSeek(0);
-    void tauriApi.setQueue(list, 0);
-    void tauriApi.playTrack(list[0]);
-  };
-
-  const handleAddToQueue = (track: DemoTrack) => {
-    upsertTracks([track]);
-    setQueueIds((prev) =>
-      prev.includes(track.video_id) ? prev : [...prev, track.video_id],
-    );
-  };
-
-  const handleToggleLike = (videoId: string) => {
-    const target = tracks.find((t) => t.video_id === videoId);
-    const nextLiked = target ? !target.liked : true;
-    setTracks((prev) =>
-      prev.map((t) => (t.video_id === videoId ? { ...t, liked: nextLiked } : t)),
-    );
-    if (target) {
-      void tauriApi.toggleLikeSong(target, nextLiked);
-    }
-  };
-
-  const handleToggleOffline = (videoId: string) => {
-    const target = tracks.find((t) => t.video_id === videoId);
-    const nextOffline = target ? !target.offline : true;
-    setTracks((prev) =>
-      prev.map((t) => (t.video_id === videoId ? { ...t, offline: nextOffline } : t)),
-    );
-    if (target) {
-      if (nextOffline) {
-        void tauriApi.downloadTrack(
-          target,
-          settings.audioQuality.toLowerCase().includes('m4a') ? 'aac_128' : 'opus_160',
-        );
-      } else {
-        void tauriApi.removeOfflineTrack(videoId);
+      } catch (err) {
+        reportIpcError(err);
       }
     }
-  };
-
-  const handleSeek = (posMs: number) => {
-    setCurrentTimeMs(posMs);
-    resetClockAnchorForSeek(posMs);
-    void tauriApi.seekTo(posMs);
-  };
-
-  const handleTogglePlay = () => {
-    setIsPlaying((p) => !p);
-    void tauriApi.togglePlayback();
-  };
-
-  const handleNext = () => {
-    if (queueTracks.length > 0) {
-      const [nextTrack, ...rest] = queueTracks;
-      setActiveTrackId(nextTrack.video_id);
-      recordTrackPlay(nextTrack.video_id);
-      setQueueIds(rest.map((t) => t.video_id));
-      setCurrentTimeMs(0);
-      setIsPlaying(true);
-      return;
-    }
-    const idx = tracks.findIndex((t) => t.video_id === activeTrackId);
-    const next = tracks[(idx + 1) % tracks.length];
-    handlePlayTrack(next);
-  };
-
-  const handlePrev = () => {
-    if (currentTimeMs > 3000) {
-      setCurrentTimeMs(0);
-      return;
-    }
-    const idx = tracks.findIndex((t) => t.video_id === activeTrackId);
-    const prev = tracks[(idx - 1 + tracks.length) % tracks.length];
-    handlePlayTrack(prev);
-  };
-
-  const handleCreatePlaylist = (name: string, source: 'local' | 'ytm') => {
-    const id = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`;
-    const created: DemoPlaylist = {
-      id,
-      name,
-      description:
-        source === 'ytm'
-          ? 'Synced with your YouTube Music library.'
-          : 'Saved in your local library.',
-      source,
-      curator: source === 'ytm' ? 'YouTube Music' : 'Local Library',
-      cover_url: tracks[0].thumbnail_url,
-      tracks: [currentTrack.video_id],
-    };
-    setPlaylists((prev) => [...prev, created]);
-    pushRoute({ kind: 'playlist', playlistId: id });
-  };
+    pushRoute({ kind: 'search' });
+  }, [handleImportSpotifyUrl, handlePlayTrack, pushRoute, reportIpcError, searchQuery]);
 
   if (route.kind === 'lyrics') {
     return (
-      <>
-        <ZenLyricsView
-          currentTrack={currentTrack}
-          isPlaying={isPlaying}
-          currentTimeMs={currentTimeMs}
-          durationMs={durationMs}
-          shuffle={shuffle}
-          repeatMode={repeatMode}
-          upNext={queueTracks}
-          lyrics={lyricsLines}
-          lyricSource={lyricSource}
-          lyricOffsetMs={lyricOffsetMs}
-          onBack={() =>
-            historyIdx > 0
-              ? setHistoryIdx(historyIdx - 1)
-              : pushRoute({ kind: 'nav', section: 'home' })
-          }
-          onOpenFullQueue={() => {
-            setRightPanelTab('queue');
-            setShowRightPanel(true);
-            if (historyIdx > 0) {
-              setHistoryIdx(historyIdx - 1);
-            } else {
-              pushRoute({ kind: 'nav', section: 'home' });
-            }
-          }}
-          onInspectTrack={(track) => setInspectedTrack(track)}
-          onTogglePlay={handleTogglePlay}
-          onPrev={handlePrev}
-          onNext={handleNext}
-          onToggleShuffle={() => {
-            setShuffle((s) => {
-              const next = !s;
-              void tauriApi.setShuffle(next);
-              return next;
-            });
-          }}
-          onCycleRepeat={() =>
-            setRepeatMode((r) => {
-              const next = r === 'off' ? 'all' : r === 'all' ? 'one' : 'off';
-              void tauriApi.setRepeatMode(next);
-              return next;
-            })
-          }
-          onToggleLike={handleToggleLike}
-          onSeekMs={handleSeek}
-          onSelectTrack={handlePlayTrack}
-          onAdjustOffsetMs={(delta) =>
-            setLyricOffsetMs((v) => {
-              const next = v + delta;
-              void tauriApi.setLyricOffset(currentTrack.video_id, next);
-              return next;
-            })
-          }
-        />
-        <SettingsModal
-          open={settingsOpen}
-          settings={settings}
-          onClose={() => setSettingsOpen(false)}
-          onSave={setSettings}
-        />
-        <TrackDetailModal
-          track={liveInspectedTrack}
-          onClose={() => setInspectedTrack(null)}
-          onPlayTrack={handlePlayTrack}
-          onAddToQueue={handleAddToQueue}
-          onToggleLike={(videoId) => {
-            if (liveInspectedTrack) upsertTracks([liveInspectedTrack]);
-            handleToggleLike(videoId);
-          }}
-          onToggleOffline={(videoId) => {
-            if (liveInspectedTrack) upsertTracks([liveInspectedTrack]);
-            handleToggleOffline(videoId);
-          }}
-          onOpenLyrics={(track) => {
-            handlePlayTrack(track);
-            pushRoute({ kind: 'lyrics' });
-          }}
-        />
-      </>
+      <ZenLyricsShell
+        currentTrack={currentTrack}
+        isPlaying={isPlaying}
+        durationMs={durationMs}
+        shuffle={shuffle}
+        repeatMode={repeatMode}
+        queueTracks={queueTracks}
+        lyricsLines={lyricsLines}
+        lyricOffsetMs={lyricOffsetMs}
+        lyricSource={lyricSource}
+        detectedIntroMs={detectedIntroMs}
+        isSwitchingLyricSource={isSwitchingLyricSource}
+        settings={settings}
+        settingsOpen={settingsOpen}
+        settingsTab={settingsTab}
+        liveInspectedTrack={liveInspectedTrack}
+        playlists={playlists}
+        onBack={() => setHistoryIdx((idx) => (idx > 0 ? idx - 1 : 0))}
+        onTogglePlay={handleTogglePlay}
+        onPrev={handlePrev}
+        onNext={handleNext}
+        onToggleShuffle={() => {
+          setShuffle((s) => {
+            const next = !s;
+            void tauriApi.setShuffle(next);
+            return next;
+          });
+        }}
+        onCycleRepeat={() =>
+          setRepeatMode((r) => {
+            const next = r === 'off' ? 'all' : r === 'all' ? 'one' : 'off';
+            void tauriApi.setRepeatMode(next);
+            return next;
+          })
+        }
+        onToggleLike={handleToggleLike}
+        onToggleOffline={handleToggleOffline}
+        onSeekMs={handleSeek}
+        onSelectTrack={handlePlayTrack}
+        onAdjustOffsetMs={(deltaMs) => updateLyricOffsetMs(lyricOffsetMs + deltaMs)}
+        onApplyOffsetMs={(nextOffset) => updateLyricOffsetMs(nextOffset)}
+        onSwitchLyricSource={handleSwitchLyricSource}
+        onSetLyricsLines={setLyricsLines}
+        onSetLyricOffsetMs={setLyricOffsetMs}
+        onSetLyricSource={setLyricSource}
+        onSetIsSwitchingLyricSource={setIsSwitchingLyricSource}
+        onCloseSettings={() => setSettingsOpen(false)}
+        onYtmStatusChanged={(ytmConnected) =>
+          setSettings((prev) => ({ ...prev, ytmConnected }))
+        }
+        onYtmAccountChanged={() => void refreshYtmLibrary()}
+        onSaveSettings={handleSaveSettings}
+        onCloseInspectedTrack={() => setInspectedTrack(null)}
+        onAddToQueue={handleAddToQueue}
+        onAddToPlaylist={handleAddTrackToPlaylist}
+        onUpsertTracks={upsertTracks}
+        onOpenLyricsForTrack={(track) => {
+          handlePlayTrack(track);
+          pushRoute({ kind: 'lyrics' });
+        }}
+        showToast={showToast}
+        reportIpcError={reportIpcError}
+      />
     );
   }
 
@@ -679,7 +701,7 @@ export function App() {
 
   const activePlaylist =
     route.kind === 'playlist'
-      ? playlists.find((p) => p.id === route.playlistId) ?? playlists[0]
+      ? [...smartPlaylists, ...playlists].find((p) => p.id === route.playlistId) ?? playlists[0]
       : null;
 
   const getSectionTracks = (section: NavSection): DemoTrack[] => {
@@ -690,13 +712,54 @@ export function App() {
         .map((id) => tracks.find((t) => t.video_id === id))
         .filter((t): t is DemoTrack => Boolean(t));
     }
-    if (section === 'explore') return tracks.length > 4 ? tracks.slice(4) : tracks;
-    if (section === 'trending') return [...tracks].reverse();
+    if (section === 'explore') {
+      return exploreTracks.length > 0 ? exploreTracks : tracks.length > 4 ? tracks.slice(4) : tracks;
+    }
+    if (section === 'trending') {
+      return trendingTracks.length > 0 ? trendingTracks : [...tracks].reverse();
+    }
     return tracks;
   };
 
   return (
-    <div className="h-screen w-screen bg-[#121212] text-[#FAFAFA] flex flex-col overflow-hidden">
+    <MotionConfig reducedMotion="user">
+    <LazyMotion features={domAnimation}>
+      <div
+        data-density={settings.layoutDensity ?? 'comfortable'}
+        className="h-screen w-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col overflow-hidden"
+      >
+      <SponsorBlockWatcher
+        inTauri={inTauri}
+        enabled={Boolean(settings.sponsorBlockAutoSkip)}
+        isPlaying={isPlaying}
+        videoId={currentTrack.video_id}
+        skipSegmentsRef={skipSegmentsRef}
+        lastSkippedKeyRef={lastSkippedKeyRef}
+      />
+      <AiTrackFilterWatcher
+        enabled={Boolean(settings.excludeAiGenerated)}
+        track={currentTrack.video_id ? currentTrack : null}
+        onSkipAiTrack={(skipped) => {
+          showToast(`Skipped AI-flagged track: ${skipped.title}`, 'info');
+          handleNext();
+        }}
+      />
+      <ScrobbleWatcher
+        config={settings.scrobbleConfig}
+        track={currentTrack.video_id ? currentTrack : null}
+        isPlaying={isPlaying}
+      />
+      <SleepTimerEndWatcher
+        active={sleepTimerChoice === 'end'}
+        isPlaying={isPlaying}
+        durationMs={durationMs}
+        onTriggerEnd={() => {
+          setSleepTimerChoice('off');
+          setIsPlaying(false);
+          void tauriApi.togglePlayback().catch(reportIpcError);
+          showToast('Sleep timer ended — playback paused', 'info');
+        }}
+      />
       <Titlebar
         searchQuery={searchQuery}
         onSearchChange={(q) => {
@@ -705,7 +768,8 @@ export function App() {
             pushRoute({ kind: 'search' });
           }
         }}
-        onSearchSubmit={() => pushRoute({ kind: 'search' })}
+        onSearchSubmit={() => void handleSearchSubmit()}
+        onSearchFocus={() => pushRoute({ kind: 'search' })}
         canGoBack={historyIdx > 0}
         canGoForward={historyIdx < history.length - 1}
         onBack={() => setHistoryIdx((i) => Math.max(0, i - 1))}
@@ -714,151 +778,143 @@ export function App() {
           setSettingsTab('audio');
           setSettingsOpen(true);
         }}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
         ytmConnected={settings.ytmConnected}
+        streak={streak}
+        streakIgniting={streakIgniting}
+        onOpenStats={() => pushRoute({ kind: 'nav', section: 'stats' })}
         onToggleYtmProfile={() => {
           setSettingsTab('account');
           setSettingsOpen(true);
         }}
       />
 
-      {ipcError && (
-        <div
-          role="alert"
-          className="px-6 py-2 bg-[#F43F5E]/15 border-b border-[#F43F5E]/40 text-xs text-[#FAFAFA] flex items-center justify-between gap-4 shrink-0"
-        >
-          <span className="truncate">{ipcError}</span>
-          <button
-            type="button"
-            onClick={() => setIpcError(null)}
-            className="text-xs font-medium text-[#F43F5E] hover:underline whitespace-nowrap"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+      <AppBanners
+        ipcError={ipcError}
+        ipcDiagnosis={ipcDiagnosis}
+        isOnline={isOnline}
+        currentTrack={currentTrack}
+        isPlaying={isPlaying}
+        removedPlaylistTrackBackup={removedPlaylistTrackBackup}
+        onDismissIpcError={() => {
+          setIpcError(null);
+          setIpcDiagnosis(null);
+        }}
+        onSetPlaylists={setPlaylists}
+        onDismissRemovedBackup={() => setRemovedPlaylistTrackBackup(null)}
+        reportIpcError={reportIpcError}
+      />
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        <Sidebar
-          activeNav={activeNav}
-          activePlaylistId={route.kind === 'playlist' ? route.playlistId : null}
-          playlists={playlists}
-          offlineCount={tracks.filter((t) => t.offline).length}
-          ytmConnected={settings.ytmConnected}
-          onSelectNav={(section) => pushRoute({ kind: 'nav', section })}
-          onSelectPlaylist={(playlistId) => pushRoute({ kind: 'playlist', playlistId })}
-          onCreatePlaylist={handleCreatePlaylist}
-        />
+        <ErrorBoundary panelName="Sidebar">
+          <Sidebar
+            activeNav={activeNav}
+            activePlaylistId={route.kind === 'playlist' ? route.playlistId : null}
+            playlists={playlists}
+            smartPlaylists={smartPlaylists}
+            offlineCount={tracks.filter((t) => t.offline).length}
+            ytmConnected={settings.ytmConnected}
+            isImportingPlaylist={isImportingPlaylist}
+            collapsed={sidebarCollapsed}
+            onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+            onSelectNav={(section) => pushRoute({ kind: 'nav', section })}
+            onSelectPlaylist={(playlistId) => pushRoute({ kind: 'playlist', playlistId })}
+            onCreatePlaylist={handleCreatePlaylist}
+            onImportSpotifyUrl={handleImportSpotifyUrl}
+          />
+        </ErrorBoundary>
 
-        <main className="flex-1 overflow-y-auto p-6 bg-[#121212]">
-          {route.kind === 'search' && (
-            <SearchView
-              query={searchQuery}
+        <main
+          className="flex-1 overflow-y-auto px-7 py-6 bg-[var(--bg-canvas)] transition-[background-image,background-color] duration-700"
+          style={{
+            backgroundImage:
+              settings.ambientBackdrop !== false
+                ? 'radial-gradient(ellipse 80% 45% at 22% 0%, color-mix(in srgb, var(--ambient-c1) 34%, transparent), transparent 70%), radial-gradient(ellipse 75% 40% at 82% 0%, color-mix(in srgb, var(--ambient-c3) 26%, transparent), transparent 72%), radial-gradient(ellipse 85% 42% at 50% 0%, var(--accent-coral-glow), transparent 72%)'
+                : 'radial-gradient(ellipse 85% 42% at 50% 0%, var(--accent-coral-glow), transparent 72%)',
+          }}
+        >
+          <ErrorBoundary panelName="Main Content">
+            <MainContentRouter
+              route={route}
+              inTauri={inTauri}
+              searchQuery={searchQuery}
               tracks={tracks}
-              albums={inTauri ? [] : DEMO_ALBUMS}
-              artists={inTauri ? [] : DEMO_ARTISTS}
               playlists={playlists}
-              remoteResult={remoteSearchResult}
+              activePlaylist={activePlaylist}
+              activeTrackId={activeTrackId}
+              currentTrack={currentTrack}
+              isPlaying={isPlaying}
+              settings={settings}
+              remoteSearchResult={remoteSearchResult}
               isSearching={isSearching}
               searchError={searchError}
-              likedIds={likedIdSet}
-              offlineIds={offlineIdSet}
-              onPlayTrack={handlePlayTrack}
-              onPlayAll={handlePlayAll}
-              onToggleLike={handleToggleLike}
-              onSelectPlaylist={(playlistId) =>
-                pushRoute({ kind: 'playlist', playlistId })
-              }
-              onClearSearch={() => setSearchQuery('')}
-              onInspectTrack={(track) => setInspectedTrack(track)}
-            />
-          )}
-
-          {route.kind === 'playlist' && activePlaylist && (
-            <PlaylistDetailView
-              playlist={activePlaylist}
-              tracks={activePlaylist.tracks
-                .map((id) => tracks.find((t) => t.video_id === id))
-                .filter((t): t is DemoTrack => Boolean(t))}
-              activeTrackId={activeTrackId}
-              isPlaying={isPlaying}
-              onPlayTrack={handlePlayTrack}
-              onPlayAll={handlePlayAll}
-              onShufflePlay={(list) => {
-                setShuffle(true);
-                handlePlayAll([...list].reverse());
-              }}
-              onToggleLike={handleToggleLike}
-              onDownloadAll={(list) => {
-                const ids = new Set(list.map((t) => t.video_id));
-                setTracks((prev) =>
-                  prev.map((t) => (ids.has(t.video_id) ? { ...t, offline: true } : t)),
-                );
-              }}
-              onRenamePlaylist={(id, newName) =>
-                setPlaylists((prev) =>
-                  prev.map((p) => (p.id === id ? { ...p, name: newName } : p)),
-                )
-              }
-              onDeletePlaylist={(id) => {
-                setPlaylists((prev) => prev.filter((p) => p.id !== id));
-                pushRoute({ kind: 'nav', section: 'home' });
-              }}
-              onInspectTrack={(track) => setInspectedTrack(track)}
-            />
-          )}
-
-          {route.kind === 'nav' && (
-            <HomeView
-              sectionTitle={
-                route.section === 'home'
-                  ? undefined
-                  : route.section === 'liked'
-                    ? 'Liked Songs'
-                    : route.section === 'offline'
-                      ? 'Offline Downloads'
-                      : route.section.charAt(0).toUpperCase() + route.section.slice(1)
-              }
-              tracks={getSectionTracks(route.section)}
-              albums={inTauri ? [] : DEMO_ALBUMS}
-              playlists={playlists}
-              activeTrackId={activeTrackId}
-              isPlaying={isPlaying}
+              likedIdSet={likedIdSet}
+              offlineIdSet={offlineIdSet}
+              playlistDlProgress={playlistDlProgress}
               bannerSaved={bannerSaved}
-              bannerTitle={inTauri ? 'YouTube Music Top & Trending' : undefined}
-              bannerCoverUrl={inTauri ? tracks[0]?.thumbnail_url : undefined}
-              initialFilter={route.section === 'offline' ? 'Offline' : 'All'}
+              streak={streak}
+              streakIgniting={streakIgniting}
+              downloadQueue={downloadQueue}
+              getSectionTracks={getSectionTracks}
+              onPushRoute={pushRoute}
+              onSetSearchQuery={setSearchQuery}
               onPlayTrack={handlePlayTrack}
               onPlayAll={handlePlayAll}
-              onToggleSaveBanner={() => setBannerSaved((v) => !v)}
               onToggleLike={handleToggleLike}
               onToggleOffline={handleToggleOffline}
-              onSelectPlaylist={(playlistId) =>
-                pushRoute({ kind: 'playlist', playlistId })
-              }
+              onAddTrackToPlaylist={handleAddTrackToPlaylist}
+              onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
+              onUpsertTracks={upsertTracks}
               onInspectTrack={(track) => setInspectedTrack(track)}
+              onOpenContextMenu={(track, x, y) => setContextMenu({ track, x, y })}
+              onSetShuffle={setShuffle}
+              onSetPlaylistDlProgress={setPlaylistDlProgress}
+              onSetTracks={setTracks}
+              onSetPlaylists={setPlaylists}
+              onSetBannerSaved={setBannerSaved}
+              onSetPlayHistoryIds={setPlayHistoryIds}
+              onSetStreak={setStreak}
+              onSetSmartPlaylists={setSmartPlaylists}
+              onRefreshStreakAndSmart={refreshStreakAndSmart}
+              onPauseDownload={handlePauseDownload}
+              onResumeDownload={handleResumeDownload}
+              onRetryDownload={handleRetryDownload}
+              onCancelDownload={handleCancelDownload}
+              onClearFinishedDownloads={handleClearFinishedDownloads}
+              showToast={showToast}
+              reportIpcError={reportIpcError}
             />
-          )}
+          </ErrorBoundary>
         </main>
 
         {showRightPanel && (
-          <RightPanel
+          <ErrorBoundary panelName="Queue & Lyrics Panel">
+            <RightPanel
             currentTrack={currentTrack}
             queue={queueTracks}
             canUndoClear={clearedQueueBackup !== null}
             autoplayEnabled={autoplayEnabled}
-            currentTimeMs={currentTimeMs}
             lyrics={lyricsLines}
+            isLoadingLyrics={isLoadingLyrics}
             lyricOffsetMs={lyricOffsetMs}
             activeTab={rightPanelTab}
             onTabChange={setRightPanelTab}
-            onToggleAutoplay={() => setAutoplayEnabled((v) => !v)}
+            onToggleAutoplay={() =>
+              setAutoplayEnabled((v) => {
+                const next = !v;
+                void tauriApi.setAutoplay(next).catch(reportIpcError);
+                return next;
+              })
+            }
             onClearQueue={() => {
               setClearedQueueBackup(queueIds);
               setQueueIds([]);
+              syncQueueToBackend([], currentTrack);
             }}
             onUndoClearQueue={() => {
               if (clearedQueueBackup) {
                 setQueueIds(clearedQueueBackup);
+                syncQueueToBackend(clearedQueueBackup, currentTrack);
                 setClearedQueueBackup(null);
               }
             }}
@@ -867,20 +923,27 @@ export function App() {
             onSeekMs={handleSeek}
             onOpenLyricsView={() => pushRoute({ kind: 'lyrics' })}
             onInspectTrack={(track) => setInspectedTrack(track)}
+            onReorderQueue={handleReorderQueue}
+            onRemoveFromQueue={handleRemoveFromQueue}
+            onCloseDrawer={() => setShowRightPanel(false)}
           />
+          </ErrorBoundary>
         )}
       </div>
 
-      <PlayerDock
+      <ErrorBoundary panelName="Player Dock" compact>
+        <PlayerDock
         currentTrack={currentTrack}
         isPlaying={isPlaying}
-        currentTimeMs={currentTimeMs}
+        isBuffering={isBuffering}
         durationMs={durationMs}
         shuffle={shuffle}
         repeatMode={repeatMode}
         volume={volume}
         muted={muted}
         showRightPanel={showRightPanel}
+        sleepTimerLabel={sleepTimerLabel}
+        onSetSleepTimer={applySleepTimer}
         onTogglePlay={handleTogglePlay}
         onPrev={handlePrev}
         onNext={handleNext}
@@ -913,53 +976,58 @@ export function App() {
         }
         onToggleLike={handleToggleLike}
         onOpenZenMode={() => pushRoute({ kind: 'lyrics' })}
+        onOpenMiniPlayer={() => {
+          if (isTauriRuntime()) {
+            void tauriApi.openMiniPlayer().catch(reportIpcError);
+          } else {
+            showToast('Floating Mini Player is available in the desktop app', 'info');
+          }
+        }}
         onToggleRightPanel={() => setShowRightPanel((v) => !v)}
         onInspectTrack={(track) => setInspectedTrack(track)}
       />
+      </ErrorBoundary>
 
-      <TrackDetailModal
-        track={liveInspectedTrack}
-        onClose={() => setInspectedTrack(null)}
+      <AppModalHost
+        liveInspectedTrack={liveInspectedTrack}
+        playlists={playlists}
+        tracks={tracks}
+        settingsOpen={settingsOpen}
+        settingsTab={settingsTab}
+        settings={settings}
+        commandPaletteOpen={commandPaletteOpen}
+        shortcutsOpen={shortcutsOpen}
+        isPlaying={isPlaying}
+        sidebarCollapsed={sidebarCollapsed}
+        contextMenu={contextMenu}
+        toasts={toasts}
+        setInspectedTrack={setInspectedTrack}
+        setSettingsOpen={setSettingsOpen}
+        setSettingsTab={setSettingsTab}
+        setSettings={setSettings}
+        setCommandPaletteOpen={setCommandPaletteOpen}
+        setShortcutsOpen={setShortcutsOpen}
+        setSidebarCollapsed={setSidebarCollapsed}
+        setContextMenu={setContextMenu}
         onPlayTrack={handlePlayTrack}
         onAddToQueue={handleAddToQueue}
-        onToggleLike={(videoId) => {
-          if (liveInspectedTrack) upsertTracks([liveInspectedTrack]);
-          handleToggleLike(videoId);
-        }}
-        onToggleOffline={(videoId) => {
-          if (liveInspectedTrack) upsertTracks([liveInspectedTrack]);
-          handleToggleOffline(videoId);
-        }}
-        onOpenLyrics={(track) => {
-          handlePlayTrack(track);
-          pushRoute({ kind: 'lyrics' });
-        }}
-      />
-
-      <SettingsModal
-        open={settingsOpen}
-        initialTab={settingsTab}
-        settings={settings}
-        onClose={() => setSettingsOpen(false)}
-        onYtmStatusChanged={(ytmConnected) =>
-          setSettings((prev) => ({ ...prev, ytmConnected }))
-        }
-        onSave={(next) => {
-          setSettings(next);
-          void tauriApi.saveSettings({
-            audio_quality: next.audioQuality,
-            normalize_volume: next.normalizeVolume,
-            crossfade_sec: next.crossfadeSec,
-            lru_cache_path: next.lruCachePath,
-            lru_limit_gb: next.lruLimitGb,
-            offline_downloads_path: next.offlineDownloadsPath,
-            discord_rpc_enabled: next.discordRpcEnabled,
-            prefer_ytdlp: next.preferYtdlp,
-            close_to_tray: next.closeToTray,
-          });
-        }}
+        onPlayNext={handlePlayNext}
+        onAddTrackToPlaylist={handleAddTrackToPlaylist}
+        onToggleLike={handleToggleLike}
+        onToggleOffline={handleToggleOffline}
+        onTogglePlay={handleTogglePlay}
+        onNext={handleNext}
+        onPrev={handlePrev}
+        onOpenLyrics={() => pushRoute({ kind: 'lyrics' })}
+        onGoHome={() => pushRoute({ kind: 'nav', section: 'home' })}
+        onSaveSettings={handleSaveSettings}
+        onRefreshYtmLibrary={refreshYtmLibrary}
+        upsertTracks={upsertTracks}
+        showToast={showToast}
       />
     </div>
+    </LazyMotion>
+    </MotionConfig>
   );
 }
 
