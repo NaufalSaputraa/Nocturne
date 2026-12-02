@@ -42,4 +42,88 @@ describe('ZenLyricsView', () => {
     fireEvent.click(screen.getByRole('button', { name: '+100ms' }));
     expect(onAdjustOffsetMs).toHaveBeenCalledWith(100);
   });
+
+  it('supports MV intro sync, lyric source switching, and Korean Hangul romanization', () => {
+    const onApplyOffsetMs = vi.fn();
+    const onSwitchLyricSource = vi.fn();
+    const koreanLyrics = [
+      {
+        start_time_ms: 10_000,
+        end_time_ms: 15_000,
+        text: '사랑해',
+      },
+    ];
+    render(
+      <ZenLyricsView
+        currentTrack={DEMO_TRACKS[0]}
+        isPlaying={true}
+        currentTimeMs={12_000}
+        durationMs={200_000}
+        shuffle={false}
+        repeatMode="off"
+        upNext={[]}
+        lyrics={koreanLyrics}
+        lyricSource="LRCLIB"
+        lyricOffsetMs={0}
+        detectedIntroMs={8_500}
+        onBack={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onPrev={vi.fn()}
+        onNext={vi.fn()}
+        onToggleShuffle={vi.fn()}
+        onCycleRepeat={vi.fn()}
+        onToggleLike={vi.fn()}
+        onSeekMs={vi.fn()}
+        onSelectTrack={vi.fn()}
+        onAdjustOffsetMs={vi.fn()}
+        onApplyOffsetMs={onApplyOffsetMs}
+        onSwitchLyricSource={onSwitchLyricSource}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Sync Intro \(-8\.5s\)/i }));
+    expect(onApplyOffsetMs).toHaveBeenCalledWith(-8_500);
+
+    fireEvent.click(screen.getByRole('button', { name: 'BetterLyrics' }));
+    expect(onSwitchLyricSource).toHaveBeenCalledWith('betterlyrics');
+
+    fireEvent.click(screen.getByRole('button', { name: 'LyricsPlus' }));
+    expect(onSwitchLyricSource).toHaveBeenCalledWith('lyricsplus');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Romanize' }));
+    expect(screen.getByText('saranghae')).toBeInTheDocument();
+  });
+
+  it('renders ambient flowing backdrop and shows Resume Auto-Scroll after manual wheel scroll', () => {
+    render(
+      <ZenLyricsView
+        currentTrack={DEMO_TRACKS[0]}
+        isPlaying={true}
+        currentTimeMs={20_000}
+        durationMs={200_000}
+        shuffle={false}
+        repeatMode="off"
+        upNext={[]}
+        lyrics={DEMO_ZEN_LYRICS}
+        lyricSource="BetterLyrics"
+        lyricOffsetMs={0}
+        ambientBackdrop={true}
+        onBack={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onPrev={vi.fn()}
+        onNext={vi.fn()}
+        onToggleShuffle={vi.fn()}
+        onCycleRepeat={vi.fn()}
+        onToggleLike={vi.fn()}
+        onSeekMs={vi.fn()}
+        onSelectTrack={vi.fn()}
+        onAdjustOffsetMs={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('ambient-flowing-backdrop')).toBeInTheDocument();
+    const firstLine = screen.getByRole('button', { name: DEMO_ZEN_LYRICS[0].text });
+    fireEvent.wheel(firstLine);
+    expect(screen.getByRole('button', { name: 'Resume Auto-Scroll' })).toBeInTheDocument();
+  });
 });

@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowUpDown,
   BadgeCheck,
@@ -20,8 +21,11 @@ import {
   type DropdownOption,
 } from '../components/ui/InteractiveDropdown';
 import { formatTimeSec } from '../lib/format';
-import type { DemoPlaylist, DemoTrack } from '../types/nocturne';
+import { cancelPrefetchTrack, schedulePrefetchTrack } from '../lib/tauri';
+import type { DemoPlaylist, DemoTrack, DownloadQueueItem } from '../types/nocturne';
 import { ArtworkImage } from '../components/ui/ArtworkImage';
+import { DownloadQueuePanel } from '../components/ui/DownloadQueuePanel';
+import { useI18n } from '../lib/i18n';
 
 type SortKey = 'custom' | 'title' | 'duration';
 
@@ -36,21 +40,31 @@ export interface PlaylistDetailViewProps {
   tracks: DemoTrack[];
   activeTrackId: string;
   isPlaying?: boolean;
+  externalDownloadProgress?: { completed: number; total: number } | null;
   onPlayTrack: (track: DemoTrack) => void;
   onPlayAll: (tracks: DemoTrack[]) => void;
   onShufflePlay: (tracks: DemoTrack[]) => void;
   onToggleLike: (videoId: string) => void;
-  onDownloadAll: (tracks: DemoTrack[]) => void;
+  onDownloadAll: (tracks: DemoTrack[]) => void | Promise<void>;
   onRenamePlaylist: (id: string, newName: string) => void;
   onDeletePlaylist: (id: string) => void;
+  onRemoveTrack?: (playlistId: string, videoId: string) => void;
   onInspectTrack?: (track: DemoTrack) => void;
+  onTrackContextMenu?: (e: React.MouseEvent, track: DemoTrack) => void;
+  downloadQueue?: DownloadQueueItem[];
+  onPauseDownload?: (videoId: string) => void;
+  onResumeDownload?: (videoId: string) => void;
+  onRetryDownload?: (videoId: string) => void;
+  onCancelDownload?: (videoId: string) => void;
+  onClearFinishedDownloads?: () => void;
 }
 
-export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
+const PlaylistDetailViewInner: React.FC<PlaylistDetailViewProps> = ({
   playlist,
   tracks,
   activeTrackId,
   isPlaying = true,
+  externalDownloadProgress = null,
   onPlayTrack,
   onPlayAll,
   onShufflePlay,
@@ -58,8 +72,17 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
   onDownloadAll,
   onRenamePlaylist,
   onDeletePlaylist,
+  onRemoveTrack,
   onInspectTrack,
+  onTrackContextMenu,
+  downloadQueue = [],
+  onPauseDownload,
+  onResumeDownload,
+  onRetryDownload,
+  onCancelDownload,
+  onClearFinishedDownloads,
 }) => {
+  const { t } = useI18n();
   const [filterText, setFilterText] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('custom');
   const [layoutMode, setLayoutMode] = useState<'list' | 'grid'>('list');
@@ -114,35 +137,61 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
     });
 
   const totalSec = tracks.reduce((sum, t) => sum + t.duration_sec, 0);
+  const listParentRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (editingName) {
+      renameInputRef.current?.focus();
+    }
+  }, [editingName]);
+  const shouldVirtualize = filtered.length > 60;
+  // oxlint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual useVirtualizer returns unmemoizable helper functions
+  const rowVirtualizer = useVirtualizer({
+    count: shouldVirtualize ? filtered.length : 0,
+    getScrollElement: () => listParentRef.current,
+    estimateSize: () => 52,
+    overscan: 8,
+  });
   const totalMins = Math.round(totalSec / 60);
   const durationLabel =
     totalMins >= 60
       ? `${Math.floor(totalMins / 60)} hr ${totalMins % 60} min`
       : `${totalMins} min`;
 
-  const handleDownloadPlaylist = () => {
-    setDownloadProgress(45);
-    setTimeout(() => {
-      onDownloadAll(tracks);
+  const handleDownloadPlaylist = async () => {
+    setDownloadProgress(5);
+    try {
+      await onDownloadAll(tracks);
       setDownloadProgress(100);
-    }, 180);
+    } catch {
+      setDownloadProgress(null);
+    }
   };
+
+  const effectiveProgress =
+    externalDownloadProgress && externalDownloadProgress.total > 0
+      ? Math.round((externalDownloadProgress.completed / externalDownloadProgress.total) * 100)
+      : downloadProgress;
 
   return (
     <div className="flex flex-col w-full">
       {/* Playlist Hero Section */}
       <section className="flex flex-col sm:flex-row sm:items-center gap-6 mb-7 group">
-        <div className="relative w-44 h-44 rounded-xl overflow-hidden shrink-0 bg-[#18181B] border border-[#27272A]">
+        <div className="relative w-44 h-44 rounded-xl overflow-hidden shrink-0 bg-[#18181B] border border-[#27272A] shadow-xl">
           <img
             src={playlist.cover_url}
             alt={playlist.name}
-            className="w-full h-full aspect-square object-cover"
+            className="cover-zoom w-full h-full aspect-square object-cover"
           />
         </div>
 
         <div className="flex flex-col justify-center min-w-0 flex-1">
           <span className="text-xs font-medium text-[#A1A1AA] mb-1.5 whitespace-nowrap">
-            {playlist.source === 'ytm' ? 'YouTube Music Playlist' : 'Local Playlist'}
+            {playlist.source === 'smart'
+              ? 'Smart Mix • Auto-updated'
+              : playlist.source === 'ytm'
+                ? 'YouTube Music Playlist'
+                : 'Local Playlist'}
           </span>
 
           {editingName ? (
@@ -157,14 +206,14 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
               className="flex items-center gap-2 mb-1"
             >
               <input
+                ref={renameInputRef}
                 id="playlist-rename-input"
                 name="playlistName"
                 type="text"
                 aria-label="Playlist name"
                 value={draftName}
                 onChange={(e) => setDraftName(e.target.value)}
-                autoFocus
-                className="bg-[#222226] border border-[#3F3F46] rounded-lg px-3 py-1 text-2xl font-bold text-white outline-none"
+                className="bg-[var(--bg-elevated)] border border-[var(--border-subtle)] focus:border-[var(--accent-coral)] rounded-lg px-3 py-1 text-2xl font-bold text-[var(--text-primary)] outline-none transition-colors"
               />
               <button
                 type="submit"
@@ -181,26 +230,30 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
               </button>
             </form>
           ) : (
-            <h1 className="text-4xl font-bold text-white tracking-tight truncate">
+            <h1 className="text-4xl font-semibold text-[#EDEDED] tracking-tight truncate">
               {playlist.name}
             </h1>
           )}
 
-          <p className="text-sm text-[#A1A1AA] mt-1.5 line-clamp-1">
+          <p className="text-sm text-[#A1A1A6] mt-1.5 line-clamp-1">
             {playlist.description}
           </p>
 
-          <div className="flex items-center gap-2 mt-2 text-xs text-[#FAFAFA] flex-wrap">
+          <div className="flex items-center gap-2 mt-2 text-xs text-[#EDEDED] flex-wrap">
             <span className="font-medium">Nocturne</span>
-            <span className="text-[#8E8E98]">•</span>
-            <span className="text-[#F43F5E] font-medium inline-flex items-center gap-1 whitespace-nowrap">
+            <span className="text-[#85858B]">•</span>
+            <span className="text-[var(--accent-coral)] font-medium inline-flex items-center gap-1 whitespace-nowrap">
               <BadgeCheck className="w-3.5 h-3.5" />
-              {playlist.source === 'ytm' ? 'YouTube Music' : 'Local Library'}
+              {playlist.source === 'smart'
+                ? 'Smart Mix'
+                : playlist.source === 'ytm'
+                  ? 'YouTube Music'
+                  : 'Local Library'}
             </span>
-            <span className="text-[#8E8E98]">•</span>
+            <span className="text-[#85858B]">•</span>
             <span className="whitespace-nowrap">{tracks.length} songs</span>
-            <span className="text-[#8E8E98]">•</span>
-            <span className="text-[#A1A1AA] tabular-nums whitespace-nowrap">
+            <span className="text-[#85858B]">•</span>
+            <span className="text-[#A1A1A6] tabular-nums whitespace-nowrap">
               {durationLabel}
             </span>
           </div>
@@ -209,7 +262,7 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
             <button
               type="button"
               onClick={() => onPlayAll(tracks)}
-              className="bg-white hover:bg-[#E4E4E7] text-black px-6 py-2 rounded-full font-semibold text-sm inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+              className="tactile-press h-9 bg-[#EDEDED] hover:bg-white text-[#0F0F10] px-4 rounded-lg font-medium text-sm inline-flex items-center gap-2 transition-colors whitespace-nowrap"
             >
               <Play className="w-4 h-4 fill-current" />
               <span>Play All</span>
@@ -218,29 +271,34 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
             <button
               type="button"
               onClick={() => onShufflePlay(tracks)}
-              className="bg-[#18181B] border border-[#27272A] hover:bg-[#222226] text-white px-5 py-2 rounded-full font-medium text-sm inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+              className="tactile-press h-9 bg-[#19191B] border border-white/[0.07] hover:bg-[#232325] text-[#EDEDED] px-4 rounded-lg font-medium text-sm inline-flex items-center gap-2 transition-colors whitespace-nowrap"
             >
-              <Shuffle className="w-4 h-4 text-[#A1A1AA]" />
-              <span>Shuffle</span>
+              <Shuffle className="w-4 h-4 text-[#A1A1A6]" />
+              <span>{t('playlist.shuffle')}</span>
             </button>
 
             <button
               type="button"
-              onClick={handleDownloadPlaylist}
+              onClick={() => void handleDownloadPlaylist()}
               title="Download all for offline playback"
-              className="h-9 px-3.5 rounded-full bg-[#18181B] border border-[#27272A] hover:bg-[#222226] flex items-center gap-1.5 text-xs font-medium text-[#FAFAFA] transition-colors whitespace-nowrap"
+              className="h-9 px-3.5 rounded-lg bg-[#19191B] border border-white/[0.07] hover:bg-[#232325] flex items-center gap-1.5 text-xs font-medium text-[#EDEDED] transition-colors whitespace-nowrap"
             >
-              <Download className="w-4 h-4 text-emerald-400" />
+              <Download
+                className={`w-4 h-4 ${
+                  effectiveProgress !== null ? 'text-emerald-400' : 'text-[#A1A1A6]'
+                }`}
+              />
               <span className="tabular-nums">
-                {downloadProgress === null
+                {effectiveProgress === null
                   ? 'Download'
-                  : downloadProgress < 100
-                    ? `Downloading ${downloadProgress}%`
+                  : effectiveProgress < 100
+                    ? `Downloading ${effectiveProgress}%`
                     : 'Downloaded'}
               </span>
             </button>
 
             {/* Overflow menu for destructive/secondary playlist actions */}
+            {playlist.source !== 'smart' && (
             <div className="relative" data-playlist-menu>
               <button
                 type="button"
@@ -250,13 +308,13 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
                 }}
                 aria-label="Playlist options"
                 title="Playlist options"
-                className="w-9 h-9 rounded-full bg-[#18181B] border border-[#27272A] hover:bg-[#222226] flex items-center justify-center text-[#A1A1AA] hover:text-white transition-colors"
+                className="w-9 h-9 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
               >
                 <MoreHorizontal className="w-4 h-4" />
               </button>
 
               {menuOpen && (
-                <div className="absolute left-0 mt-1.5 w-48 rounded-xl bg-[#18181B] border border-[#27272A] p-1.5 shadow-2xl z-30">
+                <div className="absolute left-0 mt-1.5 w-48 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-1.5 shadow-2xl z-30">
                   <button
                     type="button"
                     onClick={() => {
@@ -264,23 +322,23 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
                       setEditingName(true);
                       setMenuOpen(false);
                     }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-[#FAFAFA] hover:bg-[#222226] text-left"
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] text-left"
                   >
-                    <Pencil className="w-3.5 h-3.5 text-[#A1A1AA]" />
+                    <Pencil className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
                     <span>Rename playlist</span>
                   </button>
                   {!confirmDelete ? (
                     <button
                       type="button"
                       onClick={() => setConfirmDelete(true)}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-[#F43F5E] hover:bg-[#222226] text-left"
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-[var(--accent-coral-text)] hover:bg-[var(--bg-elevated)] text-left"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       <span>Delete playlist</span>
                     </button>
                   ) : (
-                    <div className="p-2 mt-1 rounded-lg bg-[#121212] border border-[#27272A] flex flex-col gap-1.5">
-                      <span className="text-[11px] text-[#FAFAFA] font-medium">
+                    <div className="p-2 mt-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex flex-col gap-1.5">
+                      <span className="text-[11px] text-[var(--text-primary)] font-medium">
                         Delete &ldquo;{playlist.name}&rdquo;?
                       </span>
                       <div className="flex items-center gap-1.5">
@@ -290,14 +348,14 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
                             setMenuOpen(false);
                             onDeletePlaylist(playlist.id);
                           }}
-                          className="flex-1 py-1 rounded bg-[#F43F5E] text-white text-[11px] font-semibold"
+                          className="flex-1 py-1 rounded bg-[var(--accent-coral-fill)] text-white text-[11px] font-semibold"
                         >
                           Confirm
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmDelete(false)}
-                          className="flex-1 py-1 rounded bg-[#222226] text-[#A1A1AA] text-[11px]"
+                          className="flex-1 py-1 rounded bg-[var(--bg-elevated)] text-[var(--text-secondary)] text-[11px]"
                         >
                           Cancel
                         </button>
@@ -307,22 +365,39 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
                 </div>
               )}
             </div>
+            )}
           </div>
         </div>
       </section>
 
       {/* Filter & Layout Toolbar */}
-      <div className="flex items-center justify-between py-2.5 mb-3 bg-[#18181B] border border-[#27272A] rounded-xl px-3">
-        <div className="w-60 bg-[#222226] rounded-lg px-3 py-1.5 flex items-center gap-2">
+      {downloadQueue.length > 0 &&
+        onPauseDownload &&
+        onResumeDownload &&
+        onRetryDownload &&
+        onCancelDownload &&
+        onClearFinishedDownloads && (
+          <DownloadQueuePanel
+            items={downloadQueue}
+            onPause={onPauseDownload}
+            onResume={onResumeDownload}
+            onRetry={onRetryDownload}
+            onCancel={onCancelDownload}
+            onClearFinished={onClearFinishedDownloads}
+          />
+        )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 mb-3 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl px-3">
+        <div className="flex-1 min-w-[160px] max-w-60 bg-[var(--bg-elevated)] rounded-lg px-3 py-1.5 flex items-center gap-2">
           <Search className="w-4 h-4 text-[#8E8E98] shrink-0" />
           <input
             id="playlist-track-filter"
             name="playlistTrackFilter"
             type="text"
-            aria-label="Filter tracks"
+            aria-label={t('playlist.filterPlaceholder')}
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
-            placeholder="Filter tracks"
+            placeholder={t('playlist.filterPlaceholder')}
             className="bg-transparent border-none outline-none text-xs text-[#FAFAFA] placeholder-[#8E8E98] w-full p-0 focus:ring-0"
           />
         </div>
@@ -356,7 +431,9 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
               onClick={() => setLayoutMode('grid')}
               aria-label="Grid view"
               className={`w-7 h-7 flex items-center justify-center rounded transition-colors ${
-                layoutMode === 'grid' ? 'bg-[#27272A] text-white' : 'text-[#8E8E98] hover:text-white'
+                layoutMode === 'grid'
+                  ? 'bg-[var(--bg-active-row)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
               <LayoutGrid className="w-4 h-4" />
@@ -366,8 +443,8 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
       </div>
 
       {filtered.length === 0 ? (
-        <div className="rounded-2xl bg-[#18181B] border border-[#27272A] p-10 text-center flex flex-col items-center gap-3">
-          <p className="text-sm font-medium text-[#FAFAFA]">
+        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-10 text-center flex flex-col items-center gap-3">
+          <p className="text-sm font-medium text-[var(--text-primary)]">
             No matching tracks in this playlist
           </p>
           {filterText && (
@@ -383,165 +460,231 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
       ) : layoutMode === 'grid' ? (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           {filtered.map((track) => (
-            <div
+            <button
               key={track.video_id}
-              role="button"
-              tabIndex={0}
+              type="button"
               onClick={() => onPlayTrack(track)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  onPlayTrack(track);
-                }
-              }}
-              className="bg-[#18181B] border border-[#27272A] rounded-xl p-3 hover:bg-[#222226] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F43F5E]/60 cursor-pointer"
+              className="text-left bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl p-3 hover:bg-[var(--bg-elevated)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-coral)]/60 cursor-pointer"
             >
               <ArtworkImage
                 src={track.thumbnail_url}
                 alt={track.title}
                 className="w-full aspect-square object-cover rounded-lg mb-2.5"
               />
-              <p className="text-sm font-medium text-[#FAFAFA] truncate">{track.title}</p>
-              <p className="text-xs text-[#A1A1AA] truncate">{track.artist}</p>
-            </div>
+              <p className="text-sm font-medium text-[var(--text-primary)] truncate">{track.title}</p>
+              <p className="text-xs text-[var(--text-secondary)] truncate">{track.artist}</p>
+            </button>
           ))}
         </div>
       ) : (
-        <div className="flex flex-col w-full">
-          <div className="flex items-center text-xs font-medium text-[#8E8E98] px-3 pb-2 border-b border-[#27272A] select-none">
-            <div className="w-10 text-center">#</div>
-            <div className="flex-1 px-3 whitespace-nowrap">Title</div>
-            <div className="w-52 px-3 whitespace-nowrap">Album</div>
-            <div className="w-36 px-3 whitespace-nowrap">Date added</div>
-            <div className="w-10 text-center" />
-            <div className="w-16 text-right flex items-center justify-end pr-2">
-              <Clock className="w-4 h-4" />
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-0.5 mt-1">
-            {filtered.map((track, idx) => {
-              const isActive = track.video_id === activeTrackId;
-              return (
-                <div
-                  key={track.video_id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onPlayTrack(track)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onPlayTrack(track);
-                    }
-                  }}
-                  className={`h-13 rounded-lg transition-colors px-3 flex items-center group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F43F5E]/60 ${
-                    isActive ? 'bg-[#1E1E22]' : 'hover:bg-[#222226]'
-                  }`}
-                >
-                  <div className="w-10 flex items-center justify-center shrink-0">
+        (() => {
+          const renderTrackRow = (
+            track: DemoTrack,
+            idx: number,
+            virtualStyle?: React.CSSProperties,
+          ) => {
+            const isActive = track.video_id === activeTrackId;
+            return (
+              <div
+                key={track.video_id}
+                style={virtualStyle}
+                onMouseEnter={() => schedulePrefetchTrack(track.video_id)}
+                onMouseLeave={cancelPrefetchTrack}
+                onContextMenu={(e) => {
+                  if (onTrackContextMenu) {
+                    e.preventDefault();
+                    onTrackContextMenu(e, track);
+                  }
+                }}
+                className={`track-row-perf h-13 rounded-lg transition-colors px-3 flex items-center group ${
+                  isActive
+                    ? 'bg-[var(--bg-active-row)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                    : 'hover:bg-[var(--bg-elevated)]/60'
+                }`}
+              >
+                <div className="w-10 flex items-center justify-center shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onPlayTrack(track)}
+                    aria-label={`Play ${track.title}`}
+                    className="p-1.5 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-coral-text)]"
+                  >
                     {isActive ? (
-                      <div className="flex items-end gap-0.5 h-3.5 w-3.5" aria-label={isPlaying ? 'Playing' : 'Paused'}>
-                        <span className={`w-1 bg-[#F43F5E] rounded-full ${isPlaying ? 'h-full' : 'h-1.5 opacity-60'}`} />
-                        <span className={`w-1 bg-[#F43F5E] rounded-full ${isPlaying ? 'h-2' : 'h-1.5 opacity-60'}`} />
-                        <span className={`w-1 bg-[#F43F5E] rounded-full ${isPlaying ? 'h-3' : 'h-1.5 opacity-60'}`} />
+                      <div
+                        className="flex items-end gap-0.5 h-3.5 w-3.5"
+                        aria-label={isPlaying ? 'Playing' : 'Paused'}
+                      >
+                        <span
+                          className={`w-1 bg-[var(--accent-coral)] rounded-full ${isPlaying ? 'h-full animate-eq-1' : 'h-1.5 opacity-60'}`}
+                        />
+                        <span
+                          className={`w-1 bg-[var(--accent-coral)] rounded-full ${isPlaying ? 'h-full animate-eq-2' : 'h-1.5 opacity-60'}`}
+                        />
+                        <span
+                          className={`w-1 bg-[var(--accent-coral)] rounded-full ${isPlaying ? 'h-full animate-eq-3' : 'h-1.5 opacity-60'}`}
+                        />
                       </div>
                     ) : (
                       <>
-                        <span className="text-xs text-[#8E8E98] tabular-nums group-hover:hidden">
+                        <span className="text-xs text-[var(--text-muted)] tabular-nums group-hover:hidden">
                           {idx + 1}
                         </span>
                         <Play className="w-4 h-4 text-white fill-current hidden group-hover:block" />
                       </>
                     )}
-                  </div>
+                  </button>
+                </div>
 
-                  <div className="flex-1 flex items-center gap-3 px-3 min-w-0">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        if (onInspectTrack) {
-                          e.stopPropagation();
-                          onInspectTrack(track);
-                        }
-                      }}
-                      title={onInspectTrack ? 'View track details' : undefined}
-                      className="shrink-0 rounded-md overflow-hidden hover:ring-2 hover:ring-[#F43F5E]/70 transition-all"
-                    >
-                      <ArtworkImage
-                        src={track.thumbnail_url}
-                        alt={track.title}
-                        className="w-9 h-9 rounded-md aspect-square object-cover"
-                      />
-                    </button>
-                    <div className="flex flex-col min-w-0">
-                      <span
-                        className={`text-sm font-medium truncate ${
-                          isActive ? 'text-[#F43F5E]' : 'text-[#FAFAFA]'
-                        }`}
-                      >
-                        {track.title}
-                      </span>
-                      <span className="text-xs text-[#A1A1AA] truncate">
-                        {track.artist}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="w-52 px-3 truncate text-sm text-[#A1A1AA]">
-                    {track.album}
-                  </div>
-
-                  <div className="w-36 px-3 whitespace-nowrap text-xs text-[#8E8E98]">
-                    {track.date_added}
-                  </div>
-
-                  <div className="w-16 flex items-center justify-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleLike(track.video_id);
-                      }}
-                      aria-label={`Like ${track.title}`}
-                      className={`p-1 rounded transition-colors ${
-                        track.liked
-                          ? 'text-[#F43F5E]'
-                          : 'text-[#8E8E98] hover:text-white opacity-60 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100'
+                <div className="flex-1 flex items-center gap-3 px-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onInspectTrack) {
+                        onInspectTrack(track);
+                      } else {
+                        onPlayTrack(track);
+                      }
+                    }}
+                    title={onInspectTrack ? 'View track details' : undefined}
+                    className="shrink-0 rounded-md overflow-hidden hover:ring-2 hover:ring-[var(--accent-coral)]/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-coral-text)] transition-shadow"
+                  >
+                    <ArtworkImage
+                      src={track.thumbnail_url}
+                      alt={track.title}
+                      className="w-9 h-9 rounded-md aspect-square object-cover"
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onPlayTrack(track)}
+                    className="flex flex-col min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-coral-text)] rounded"
+                  >
+                    <span
+                      className={`text-sm font-medium truncate ${
+                        isActive ? 'text-[var(--accent-coral-text)]' : 'text-[var(--text-primary)]'
                       }`}
                     >
-                      <Heart
-                        className={`w-4 h-4 ${track.liked ? 'fill-[#F43F5E]' : ''}`}
-                      />
-                    </button>
-                    {onInspectTrack && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onInspectTrack(track);
-                        }}
-                        aria-label={`Details for ${track.title}`}
-                        title="Track details"
-                        className="p-1 rounded text-[#8E8E98] hover:text-white opacity-60 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 transition-colors"
-                      >
-                        <Info className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
+                      {track.title}
+                    </span>
+                    <span className="text-xs text-[var(--text-secondary)] truncate">
+                      {track.artist}
+                    </span>
+                  </button>
+                </div>
 
-                  <div
-                    className={`w-16 text-right pr-2 text-xs font-mono tabular-nums ${
-                      isActive ? 'text-[#F43F5E] font-medium' : 'text-[#8E8E98]'
+                <div className="hidden md:block w-52 px-3 truncate text-sm text-[var(--text-secondary)]">
+                  {track.album}
+                </div>
+
+                <div className="hidden lg:block w-36 px-3 whitespace-nowrap text-xs text-[var(--text-muted)]">
+                  {track.date_added}
+                </div>
+
+                <div className="w-20 flex items-center justify-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onToggleLike(track.video_id)}
+                    aria-label={`Like ${track.title}`}
+                    className={`tactile-press p-1.5 rounded transition-colors ${
+                      track.liked
+                        ? 'text-[var(--accent-coral-text)]'
+                        : 'text-[var(--text-muted)] hover:text-white opacity-60 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100'
                     }`}
                   >
-                    {formatTimeSec(track.duration_sec)}
-                  </div>
+                    <Heart
+                      className={`w-4 h-4 ${track.liked ? 'fill-[var(--accent-coral)] animate-like-pop' : ''}`}
+                    />
+                  </button>
+                  {onInspectTrack && (
+                    <button
+                      type="button"
+                      onClick={() => onInspectTrack(track)}
+                      aria-label={`Details for ${track.title}`}
+                      title="Track details"
+                      className="tactile-press p-1.5 rounded text-[var(--text-muted)] hover:text-white opacity-60 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 transition-colors"
+                    >
+                      <Info className="w-4 h-4" />
+                    </button>
+                  )}
+                  {onRemoveTrack && playlist.source !== 'smart' && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveTrack(playlist.id, track.video_id)}
+                      aria-label={`Remove ${track.title} from playlist`}
+                      title="Remove from playlist"
+                      className="tactile-press p-1.5 rounded text-[var(--text-muted)] hover:text-[var(--accent-coral-text)] opacity-60 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
-              );
-            })}
-          </div>
-        </div>
+
+                <div
+                  className={`w-16 text-right pr-2 text-xs font-mono tabular-nums ${
+                    isActive ? 'text-[var(--accent-coral-text)] font-medium' : 'text-[var(--text-muted)]'
+                  }`}
+                >
+                  {formatTimeSec(track.duration_sec)}
+                </div>
+              </div>
+            );
+          };
+
+          return (
+            <div className="flex flex-col w-full">
+              <div className="flex items-center text-xs font-medium text-[var(--text-muted)] px-3 pb-2 border-b border-[var(--border-subtle)] select-none">
+                <div className="w-10 text-center">#</div>
+                <div className="flex-1 px-3 whitespace-nowrap">Title</div>
+                <div className="hidden md:block w-52 px-3 whitespace-nowrap">Album</div>
+                <div className="hidden lg:block w-36 px-3 whitespace-nowrap">Date added</div>
+                <div className="w-20 text-center" />
+                <div
+                  className="w-16 text-right flex items-center justify-end pr-2"
+                  title="Duration"
+                  aria-label="Duration"
+                >
+                  <Clock className="w-4 h-4" />
+                </div>
+              </div>
+
+              <div
+                ref={listParentRef}
+                className={
+                  shouldVirtualize
+                    ? 'mt-1 max-h-[62vh] overflow-y-auto relative'
+                    : 'flex flex-col gap-0.5 mt-1'
+                }
+              >
+                {shouldVirtualize ? (
+                  <div
+                    style={{
+                      height: `${rowVirtualizer.getTotalSize()}px`,
+                      width: '100%',
+                      position: 'relative',
+                    }}
+                  >
+                    {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                      const idx = virtualRow.index;
+                      const track = filtered[idx];
+                      return renderTrackRow(track, idx, {
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        transform: `translateY(${virtualRow.start}px)`,
+                      });
+                    })}
+                  </div>
+                ) : (
+                  filtered.map((track, idx) => renderTrackRow(track, idx))
+                )}
+              </div>
+            </div>
+          );
+        })()
       )}
     </div>
   );
 };
+
+export const PlaylistDetailView = React.memo(PlaylistDetailViewInner);

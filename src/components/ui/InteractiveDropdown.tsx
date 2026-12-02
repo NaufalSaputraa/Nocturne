@@ -103,7 +103,7 @@ export function InteractiveDropdown<T extends string = string>({
         aria-controls={open ? listboxId : undefined}
         aria-label={ariaLabel ?? label}
         onClick={handleToggle}
-        className={`w-full flex items-center justify-between gap-2.5 rounded-xl border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[#F43F5E]/60 ${
+        className={`w-full flex items-center justify-between gap-2.5 rounded-xl border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-coral)]/60 ${
           size === 'sm' ? 'px-3 py-1.5 text-xs' : 'px-3.5 py-2.5 text-xs'
         } ${
           open
@@ -112,7 +112,7 @@ export function InteractiveDropdown<T extends string = string>({
         }`}
       >
         <span className="flex items-center gap-2 min-w-0">
-          {prefixIcon && <span className="shrink-0 text-[#F43F5E]">{prefixIcon}</span>}
+          {prefixIcon && <span className="shrink-0 text-[var(--accent-coral)]">{prefixIcon}</span>}
           <span className="font-medium truncate">{selectedOption?.label}</span>
           {selectedOption?.badge && (
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#27272A] text-[#A1A1AA] whitespace-nowrap shrink-0">
@@ -128,8 +128,9 @@ export function InteractiveDropdown<T extends string = string>({
       </button>
 
       {open && (
-        <ul
+        <div
           id={listboxId}
+          // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- custom styled listbox with badges and descriptions
           role="listbox"
           aria-labelledby={buttonId}
           className={`absolute z-50 mt-1.5 min-w-full w-max max-w-[360px] rounded-xl bg-[#18181B] border border-[#27272A] p-1.5 shadow-2xl ${
@@ -140,14 +141,24 @@ export function InteractiveDropdown<T extends string = string>({
             const isSelected = opt.value === value;
             const isHighlighted = idx === highlightedIdx;
             return (
-              <li
+              <div
                 key={opt.value}
+                id={`${listboxId}-opt-${idx}`}
+                // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- custom styled option inside listbox
                 role="option"
+                tabIndex={-1}
                 aria-selected={isSelected}
                 onMouseEnter={() => setHighlightedIdx(idx)}
                 onClick={() => {
                   onChange(opt.value);
                   setOpen(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onChange(opt.value);
+                    setOpen(false);
+                  }
                 }}
                 className={`flex items-start justify-between gap-3 px-3 py-2 rounded-lg cursor-pointer transition-colors ${
                   isSelected
@@ -173,12 +184,12 @@ export function InteractiveDropdown<T extends string = string>({
                   )}
                 </div>
                 <span className="w-4 h-4 flex items-center justify-center shrink-0 mt-0.5">
-                  {isSelected && <Check className="w-3.5 h-3.5 text-[#F43F5E]" />}
+                  {isSelected && <Check className="w-3.5 h-3.5 text-[var(--accent-coral)]" />}
                 </span>
-              </li>
+              </div>
             );
           })}
-        </ul>
+        </div>
       )}
     </div>
   );
