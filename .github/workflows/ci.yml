@@ -73,8 +73,8 @@ jobs:
         run: cargo test
 
       - name: Security audit (cargo-audit)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'ubuntu-latest'
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          cargo-lock: src-tauri/Cargo.lock
+          working-directory: src-tauri
