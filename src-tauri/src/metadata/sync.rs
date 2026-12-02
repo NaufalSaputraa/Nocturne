@@ -3,9 +3,33 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use std::sync::Arc;
 
-use crate::models::{AppError, SyncStatusPayload, TrackMetadata, YtmAccountStatus};
+use crate::models::{
+    AppError, SyncStatusPayload, TrackMetadata, YtmAccountChannel, YtmAccountStatus,
+};
 
 const YTM_CREDENTIAL_KEY: &str = "ytm_session_credential";
+const YTM_AUTHUSER_KEY: &str = "ytm_active_authuser";
+
+fn encode_auth_selection(account_index: u32, page_id: Option<&str>) -> String {
+    match page_id.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(pid) => format!("{account_index}:{pid}"),
+        None => account_index.to_string(),
+    }
+}
+
+fn decode_auth_selection(raw: Option<&str>) -> (u32, Option<String>) {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0, None);
+    };
+    match text.split_once(':') {
+        Some((idx_str, pid)) => {
+            let idx = idx_str.parse::<u32>().unwrap_or(0);
+            let page_id = (!pid.trim().is_empty()).then(|| pid.trim().to_string());
+            (idx, page_id)
+        }
+        None => (text.parse::<u32>().unwrap_or(0), None),
+    }
+}
 
 /// Remote YouTube Music playlist summary + tracks returned by `YtmWriteApi::fetch_playlists`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,28 +83,105 @@ impl Default for KeyringCredentialStore {
     }
 }
 
+const KEYRING_CHUNK_PREFIX: &str = "__NOCTURNE_CHUNKED__:";
+const KEYRING_MAX_CHARS_PER_ENTRY: usize = 900;
+
+impl KeyringCredentialStore {
+    fn split_chunks(value: &str) -> Vec<&str> {
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        let mut count = 0;
+        for (idx, _) in value.char_indices() {
+            if count >= KEYRING_MAX_CHARS_PER_ENTRY {
+                chunks.push(&value[start..idx]);
+                start = idx;
+                count = 0;
+            }
+            count += 1;
+        }
+        if start < value.len() {
+            chunks.push(&value[start..]);
+        }
+        chunks
+    }
+}
+
 impl CredentialStore for KeyringCredentialStore {
     fn save_secret(&self, key: &str, value: &str) -> Result<(), AppError> {
-        let entry = keyring::Entry::new(&self.service_name, key)
+        let chunks = Self::split_chunks(value);
+        if chunks.len() <= 1 {
+            let entry = keyring::Entry::new(&self.service_name, key)
+                .map_err(|e| AppError::Auth(format!("keyring entry error: {e}")))?;
+            entry
+                .set_password(value)
+                .map_err(|e| AppError::Auth(format!("keyring save error: {e}")))?;
+            return Ok(());
+        }
+
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let chunk_key = format!("{key}__chunk_{idx}");
+            let entry = keyring::Entry::new(&self.service_name, &chunk_key)
+                .map_err(|e| AppError::Auth(format!("keyring chunk entry error: {e}")))?;
+            entry
+                .set_password(chunk)
+                .map_err(|e| AppError::Auth(format!("keyring chunk save error: {e}")))?;
+        }
+
+        let manifest = format!("{KEYRING_CHUNK_PREFIX}{}", chunks.len());
+        let root_entry = keyring::Entry::new(&self.service_name, key)
             .map_err(|e| AppError::Auth(format!("keyring entry error: {e}")))?;
-        entry
-            .set_password(value)
+        root_entry
+            .set_password(&manifest)
             .map_err(|e| AppError::Auth(format!("keyring save error: {e}")))
     }
 
     fn load_secret(&self, key: &str) -> Result<Option<String>, AppError> {
         let entry = keyring::Entry::new(&self.service_name, key)
             .map_err(|e| AppError::Auth(format!("keyring entry error: {e}")))?;
-        match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(AppError::Auth(format!("keyring load error: {e}"))),
+        let raw = match entry.get_password() {
+            Ok(secret) => secret,
+            Err(keyring::Error::NoEntry) => return Ok(None),
+            Err(e) => return Err(AppError::Auth(format!("keyring load error: {e}"))),
+        };
+
+        if let Some(count_str) = raw.strip_prefix(KEYRING_CHUNK_PREFIX) {
+            let count: usize = count_str
+                .trim()
+                .parse()
+                .map_err(|e| AppError::Auth(format!("invalid keyring chunk manifest: {e}")))?;
+            let mut combined = String::new();
+            for idx in 0..count {
+                let chunk_key = format!("{key}__chunk_{idx}");
+                let chunk_entry = keyring::Entry::new(&self.service_name, &chunk_key)
+                    .map_err(|e| AppError::Auth(format!("keyring chunk entry error: {e}")))?;
+                match chunk_entry.get_password() {
+                    Ok(part) => combined.push_str(&part),
+                    Err(keyring::Error::NoEntry) => return Ok(None),
+                    Err(e) => return Err(AppError::Auth(format!("keyring chunk load error: {e}"))),
+                }
+            }
+            Ok(Some(combined))
+        } else {
+            Ok(Some(raw))
         }
     }
 
     fn delete_secret(&self, key: &str) -> Result<(), AppError> {
         let entry = keyring::Entry::new(&self.service_name, key)
             .map_err(|e| AppError::Auth(format!("keyring entry error: {e}")))?;
+        if let Ok(raw) = entry.get_password() {
+            if let Some(count_str) = raw.strip_prefix(KEYRING_CHUNK_PREFIX) {
+                if let Ok(count) = count_str.trim().parse::<usize>() {
+                    for idx in 0..count {
+                        let chunk_key = format!("{key}__chunk_{idx}");
+                        if let Ok(chunk_entry) = keyring::Entry::new(&self.service_name, &chunk_key)
+                        {
+                            let _ = chunk_entry.delete_credential();
+                        }
+                    }
+                }
+            }
+        }
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(AppError::Auth(format!("keyring delete error: {e}"))),
@@ -91,7 +192,12 @@ impl CredentialStore for KeyringCredentialStore {
 /// Abstracts authenticated YouTube Music Innertube write/read endpoints.
 #[async_trait]
 pub trait YtmWriteApi: Send + Sync {
-    async fn push_like(&self, credential: &str, video_id: &str, liked: bool) -> Result<(), AppError>;
+    async fn push_like(
+        &self,
+        credential: &str,
+        video_id: &str,
+        liked: bool,
+    ) -> Result<(), AppError>;
     async fn fetch_liked_songs(&self, credential: &str) -> Result<Vec<TrackMetadata>, AppError>;
     async fn create_playlist(&self, credential: &str, title: &str) -> Result<String, AppError>;
     async fn rename_playlist(
@@ -100,8 +206,11 @@ pub trait YtmWriteApi: Send + Sync {
         ytm_playlist_id: &str,
         new_title: &str,
     ) -> Result<(), AppError>;
-    async fn delete_playlist(&self, credential: &str, ytm_playlist_id: &str)
-        -> Result<(), AppError>;
+    async fn delete_playlist(
+        &self,
+        credential: &str,
+        ytm_playlist_id: &str,
+    ) -> Result<(), AppError>;
     async fn add_track_to_playlist(
         &self,
         credential: &str,
@@ -116,11 +225,28 @@ pub trait YtmWriteApi: Send + Sync {
         set_video_id: Option<&str>,
     ) -> Result<(), AppError>;
     async fn fetch_playlists(&self, credential: &str) -> Result<Vec<RemoteYtmPlaylist>, AppError>;
+
+    fn set_active_auth(&self, _auth_user: u32, _page_id: Option<&str>) {}
+
+    async fn fetch_account_channels(
+        &self,
+        _credential: &str,
+        _active_auth_user: u32,
+        _active_page_id: Option<&str>,
+    ) -> Vec<YtmAccountChannel> {
+        Vec::new()
+    }
 }
 
 /// Minimal RFC 3174 SHA-1 digest for YouTube Music `SAPISIDHASH` authorization headers.
 fn sha1_hex(input: &[u8]) -> String {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let bit_len = (input.len() as u64) * 8;
     let mut msg = input.to_vec();
     msg.push(0x80);
@@ -209,7 +335,11 @@ fn parse_duration_text(text: &str) -> u64 {
     }
 }
 
-fn collect_renderers<'a>(val: &'a serde_json::Value, key: &str, out: &mut Vec<&'a serde_json::Value>) {
+fn collect_renderers<'a>(
+    val: &'a serde_json::Value,
+    key: &str,
+    out: &mut Vec<&'a serde_json::Value>,
+) {
     match val {
         serde_json::Value::Object(map) => {
             if let Some(target) = map.get(key) {
@@ -275,23 +405,172 @@ fn parse_responsive_track(item: &serde_json::Value) -> Option<TrackMetadata> {
     })
 }
 
+fn extract_ytm_text(val: &serde_json::Value) -> String {
+    if let Some(s) = val.get("simpleText").and_then(|v| v.as_str()) {
+        return s.trim().to_string();
+    }
+    if let Some(runs) = val.get("runs").and_then(|v| v.as_array()) {
+        return runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("")
+            .trim()
+            .to_string();
+    }
+    String::new()
+}
+
+fn extract_thumb_url(val: &serde_json::Value) -> String {
+    val.get("thumbnails")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|u| u.as_str())
+        .map(|s| {
+            if s.starts_with("//") {
+                format!("https:{s}")
+            } else {
+                s.to_string()
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn parse_account_channels_from_menu(
+    val: &serde_json::Value,
+    auth_index: u32,
+) -> Vec<YtmAccountChannel> {
+    let mut out = Vec::new();
+
+    let mut headers = Vec::new();
+    collect_renderers(val, "activeAccountHeaderRenderer", &mut headers);
+    collect_renderers(val, "googleAccountHeaderRenderer", &mut headers);
+
+    let mut default_email = String::new();
+    for hdr in &headers {
+        let email = hdr.get("email").map(extract_ytm_text).unwrap_or_default();
+        if !email.is_empty() && default_email.is_empty() {
+            default_email = email.clone();
+        }
+        let account_name = hdr
+            .get("accountName")
+            .or_else(|| hdr.get("name"))
+            .map(extract_ytm_text)
+            .unwrap_or_default();
+        let account_photo = hdr
+            .get("accountPhoto")
+            .map(extract_thumb_url)
+            .unwrap_or_default();
+        let channel_handle = hdr
+            .get("channelHandle")
+            .map(extract_ytm_text)
+            .unwrap_or_default();
+        if !account_name.is_empty() || !email.is_empty() {
+            out.push(YtmAccountChannel {
+                account_index: auth_index,
+                account_name: if account_name.is_empty() {
+                    email.clone()
+                } else {
+                    account_name
+                },
+                account_photo,
+                channel_handle,
+                email,
+                page_id: None,
+                is_selected: true,
+            });
+        }
+    }
+
+    let mut items = Vec::new();
+    collect_renderers(val, "accountItemRenderer", &mut items);
+    for item in items {
+        let account_name = item
+            .get("accountName")
+            .map(extract_ytm_text)
+            .unwrap_or_default();
+        if account_name.is_empty() {
+            continue;
+        }
+        let account_photo = item
+            .get("accountPhoto")
+            .map(extract_thumb_url)
+            .unwrap_or_default();
+        let byline = item
+            .get("accountByline")
+            .map(extract_ytm_text)
+            .unwrap_or_default();
+        let channel_handle = if byline.starts_with('@') {
+            byline.clone()
+        } else {
+            String::new()
+        };
+        let page_id = item
+            .pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens")
+            .and_then(|v| v.as_array())
+            .and_then(|tokens| {
+                tokens.iter().find_map(|tok| {
+                    tok.pointer("/pageIdToken/pageId")
+                        .and_then(|p| p.as_str())
+                        .map(ToOwned::to_owned)
+                })
+            });
+        let email = default_email.clone();
+        let is_selected = item
+            .get("isSelected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|c| c.account_index == auth_index && c.page_id.is_none() && page_id.is_none())
+        {
+            if !account_photo.is_empty() && existing.account_photo.is_empty() {
+                existing.account_photo = account_photo;
+            }
+            continue;
+        }
+
+        out.push(YtmAccountChannel {
+            account_index: auth_index,
+            account_name,
+            account_photo,
+            channel_handle,
+            email,
+            page_id,
+            is_selected,
+        });
+    }
+
+    out
+}
+
 /// Live Innertube HTTP write API using user's stored YTM cookie/authorization header.
 pub struct InnertubeYtmWriteApi {
     http: reqwest::Client,
+    active_auth: std::sync::RwLock<(u32, Option<String>)>,
 }
 
 impl InnertubeYtmWriteApi {
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            active_auth: std::sync::RwLock::new((0, None)),
         }
     }
 
-    async fn post_browse_or_action(
+    async fn post_browse_or_action_with_auth(
         &self,
         endpoint: &str,
         credential: &str,
         body: serde_json::Value,
+        auth_user: u32,
+        page_id: Option<&str>,
     ) -> Result<serde_json::Value, AppError> {
         let url = format!("https://music.youtube.com/youtubei/v1/{endpoint}?alt=json");
         let mut req = self
@@ -300,7 +579,11 @@ impl InnertubeYtmWriteApi {
             .header("Cookie", credential)
             .header("Origin", "https://music.youtube.com")
             .header("X-Origin", "https://music.youtube.com")
-            .header("X-Goog-AuthUser", "0");
+            .header("X-Goog-AuthUser", auth_user.to_string());
+
+        if let Some(pid) = page_id.filter(|s| !s.is_empty()) {
+            req = req.header("X-Goog-PageId", pid);
+        }
 
         if let Some(sapisid) = extract_sapisid(credential) {
             let ts = chrono::Utc::now().timestamp();
@@ -322,6 +605,27 @@ impl InnertubeYtmWriteApi {
         }
         Ok(resp.json().await.unwrap_or_else(|_| serde_json::json!({})))
     }
+
+    async fn post_browse_or_action(
+        &self,
+        endpoint: &str,
+        credential: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, AppError> {
+        let (auth_user, page_id) = self
+            .active_auth
+            .read()
+            .map(|guard| (guard.0, guard.1.clone()))
+            .unwrap_or((0, None));
+        self.post_browse_or_action_with_auth(
+            endpoint,
+            credential,
+            body,
+            auth_user,
+            page_id.as_deref(),
+        )
+        .await
+    }
 }
 
 impl Default for InnertubeYtmWriteApi {
@@ -332,13 +636,23 @@ impl Default for InnertubeYtmWriteApi {
 
 #[async_trait]
 impl YtmWriteApi for InnertubeYtmWriteApi {
-    async fn push_like(&self, credential: &str, video_id: &str, liked: bool) -> Result<(), AppError> {
-        let endpoint = if liked { "like/like" } else { "like/removelike" };
+    async fn push_like(
+        &self,
+        credential: &str,
+        video_id: &str,
+        liked: bool,
+    ) -> Result<(), AppError> {
+        let endpoint = if liked {
+            "like/like"
+        } else {
+            "like/removelike"
+        };
         let body = serde_json::json!({
             "target": { "videoId": video_id },
             "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20240101.01.00" } }
         });
-        self.post_browse_or_action(endpoint, credential, body).await?;
+        self.post_browse_or_action(endpoint, credential, body)
+            .await?;
         Ok(())
     }
 
@@ -347,10 +661,15 @@ impl YtmWriteApi for InnertubeYtmWriteApi {
             "browseId": "FEmusic_liked_videos",
             "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20240101.01.00" } }
         });
-        let val = self.post_browse_or_action("browse", credential, body).await?;
+        let val = self
+            .post_browse_or_action("browse", credential, body)
+            .await?;
         let mut items = Vec::new();
         collect_renderers(&val, "musicResponsiveListItemRenderer", &mut items);
-        Ok(items.into_iter().filter_map(parse_responsive_track).collect())
+        Ok(items
+            .into_iter()
+            .filter_map(parse_responsive_track)
+            .collect())
     }
 
     async fn create_playlist(&self, credential: &str, title: &str) -> Result<String, AppError> {
@@ -385,7 +704,11 @@ impl YtmWriteApi for InnertubeYtmWriteApi {
         Ok(())
     }
 
-    async fn delete_playlist(&self, credential: &str, ytm_playlist_id: &str) -> Result<(), AppError> {
+    async fn delete_playlist(
+        &self,
+        credential: &str,
+        ytm_playlist_id: &str,
+    ) -> Result<(), AppError> {
         let body = serde_json::json!({
             "playlistId": ytm_playlist_id,
             "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20240101.01.00" } }
@@ -442,7 +765,9 @@ impl YtmWriteApi for InnertubeYtmWriteApi {
             "browseId": "FEmusic_liked_playlists",
             "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20240101.01.00" } }
         });
-        let val = self.post_browse_or_action("browse", credential, body).await?;
+        let val = self
+            .post_browse_or_action("browse", credential, body)
+            .await?;
         let mut cards = Vec::new();
         collect_renderers(&val, "musicTwoRowItemRenderer", &mut cards);
 
@@ -455,7 +780,10 @@ impl YtmWriteApi for InnertubeYtmWriteApi {
             if browse_id.is_empty() || browse_id == "VLLM" || browse_id == "VLSE" {
                 continue;
             }
-            let ytm_playlist_id = browse_id.strip_prefix("VL").unwrap_or(browse_id).to_string();
+            let ytm_playlist_id = browse_id
+                .strip_prefix("VL")
+                .unwrap_or(browse_id)
+                .to_string();
             let name = card
                 .pointer("/title/runs/0/text")
                 .and_then(|v| v.as_str())
@@ -467,7 +795,10 @@ impl YtmWriteApi for InnertubeYtmWriteApi {
                 "browseId": browse_id,
                 "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20240101.01.00" } }
             });
-            let tracks = match self.post_browse_or_action("browse", credential, pl_body).await {
+            let tracks = match self
+                .post_browse_or_action("browse", credential, pl_body)
+                .await
+            {
                 Ok(pl_val) => {
                     let mut rows = Vec::new();
                     collect_renderers(&pl_val, "musicResponsiveListItemRenderer", &mut rows);
@@ -478,7 +809,10 @@ impl YtmWriteApi for InnertubeYtmWriteApi {
                                 .pointer("/playlistItemData/playlistSetVideoId")
                                 .and_then(|v| v.as_str())
                                 .map(ToOwned::to_owned);
-                            Some(RemoteYtmTrack { track, set_video_id })
+                            Some(RemoteYtmTrack {
+                                track,
+                                set_video_id,
+                            })
                         })
                         .collect()
                 }
@@ -492,6 +826,78 @@ impl YtmWriteApi for InnertubeYtmWriteApi {
             });
         }
         Ok(playlists)
+    }
+
+    fn set_active_auth(&self, auth_user: u32, page_id: Option<&str>) {
+        if let Ok(mut guard) = self.active_auth.write() {
+            *guard = (auth_user, page_id.map(ToOwned::to_owned));
+        }
+    }
+
+    async fn fetch_account_channels(
+        &self,
+        credential: &str,
+        active_auth_user: u32,
+        active_page_id: Option<&str>,
+    ) -> Vec<YtmAccountChannel> {
+        let mut discovered = Vec::new();
+        let mut seen = std::collections::HashSet::<(String, String, Option<String>)>::new();
+
+        for auth_idx in 0..=3 {
+            let body = serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "WEB_REMIX",
+                        "clientVersion": "1.20240101.01.00"
+                    }
+                }
+            });
+            let Ok(val) = self
+                .post_browse_or_action_with_auth(
+                    "account/account_menu",
+                    credential,
+                    body,
+                    auth_idx,
+                    None,
+                )
+                .await
+            else {
+                if auth_idx == 0 {
+                    break;
+                }
+                continue;
+            };
+
+            let parsed = parse_account_channels_from_menu(&val, auth_idx);
+            if parsed.is_empty() {
+                if auth_idx > 0 {
+                    break;
+                }
+                continue;
+            }
+            let mut added_any = false;
+            for mut ch in parsed {
+                let key = (
+                    ch.email.clone(),
+                    ch.account_name.clone(),
+                    ch.page_id.clone(),
+                );
+                if seen.insert(key) {
+                    ch.is_selected = ch.account_index == active_auth_user
+                        && ch.page_id.as_deref() == active_page_id;
+                    discovered.push(ch);
+                    added_any = true;
+                }
+            }
+            if !added_any && auth_idx > 0 {
+                break;
+            }
+        }
+
+        if !discovered.is_empty() && !discovered.iter().any(|c| c.is_selected) {
+            discovered[0].is_selected = true;
+        }
+        discovered
     }
 }
 
@@ -543,24 +949,61 @@ impl SyncEngine {
         }
     }
 
+    fn apply_stored_auth_context(&self) -> (u32, Option<String>) {
+        let raw = self.creds.load_secret(YTM_AUTHUSER_KEY).ok().flatten();
+        let (auth_user, page_id) = decode_auth_selection(raw.as_deref());
+        self.api.set_active_auth(auth_user, page_id.as_deref());
+        (auth_user, page_id)
+    }
+
+    /// Returns a snapshot of `(cookie_header, authuser, page_id)` currently persisted in keyring.
+    pub fn stored_auth_snapshot(&self) -> (Option<String>, usize, Option<String>) {
+        let cred = self.creds.load_secret(YTM_CREDENTIAL_KEY).ok().flatten();
+        let raw = self.creds.load_secret(YTM_AUTHUSER_KEY).ok().flatten();
+        let (auth_user, page_id) = decode_auth_selection(raw.as_deref());
+        (cred, auth_user as usize, page_id)
+    }
+
     /// Saves YTM credentials in OS keyring, merges local liked songs up to YTM,
     /// and reconciles remote liked songs/playlists without touching `source = 'local'` playlists.
     pub async fn connect_and_merge_likes(&self, credential: &str) -> Result<(), AppError> {
         self.creds.save_secret(YTM_CREDENTIAL_KEY, credential)?;
-        self.emit("syncing", Some("Merging local likes with YouTube Music".to_string()));
+        self.apply_stored_auth_context();
+        self.emit(
+            "syncing",
+            Some("Merging local likes with YouTube Music".to_string()),
+        );
         self.reconcile_two_way().await
     }
 
     /// Removes stored YTM credentials while keeping all local likes/playlists intact.
     pub async fn disconnect(&self) -> Result<(), AppError> {
         self.creds.delete_secret(YTM_CREDENTIAL_KEY)?;
+        let _ = self.creds.delete_secret(YTM_AUTHUSER_KEY);
+        self.api.set_active_auth(0, None);
         self.emit("idle", None);
         Ok(())
     }
 
-    /// Returns whether a YTM credential is stored and how many local changes await sync.
+    /// Switches the active Google/YouTube Music brand channel or authuser slot and triggers sync.
+    pub async fn select_account(
+        &self,
+        account_index: u32,
+        page_id: Option<String>,
+    ) -> Result<YtmAccountStatus, AppError> {
+        let encoded = encode_auth_selection(account_index, page_id.as_deref());
+        self.creds.save_secret(YTM_AUTHUSER_KEY, &encoded)?;
+        self.api.set_active_auth(account_index, page_id.as_deref());
+        let _ = self.reconcile_two_way().await;
+        self.account_status().await
+    }
+
+    /// Returns whether a YTM credential is stored, discovered channels, and how many local changes await sync.
     pub async fn account_status(&self) -> Result<YtmAccountStatus, AppError> {
-        let connected = self.creds.load_secret(YTM_CREDENTIAL_KEY)?.is_some();
+        let cred_opt = self.creds.load_secret(YTM_CREDENTIAL_KEY)?;
+        let connected = cred_opt.is_some();
+        let (active_auth_user, active_page_id) = self.apply_stored_auth_context();
+
         let pending_likes: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM liked_songs WHERE sync_status IN ('pending_push', 'pending_delete')",
         )
@@ -573,9 +1016,32 @@ impl SyncEngine {
         .fetch_one(&self.pool)
         .await
         .unwrap_or(0);
+
+        let channels = match cred_opt.as_deref() {
+            Some(cred) if extract_sapisid(cred).is_some() => {
+                self.api
+                    .fetch_account_channels(cred, active_auth_user, active_page_id.as_deref())
+                    .await
+            }
+            _ => Vec::new(),
+        };
+        let active_channel = channels
+            .iter()
+            .find(|c| c.is_selected)
+            .or_else(|| channels.first());
+
         Ok(YtmAccountStatus {
             connected,
             pending_sync_count: pending_likes + pending_playlists,
+            account_name: active_channel.map(|c| c.account_name.clone()),
+            account_email: active_channel
+                .map(|c| c.email.clone())
+                .filter(|s| !s.is_empty()),
+            account_photo: active_channel
+                .map(|c| c.account_photo.clone())
+                .filter(|s| !s.is_empty()),
+            active_auth_user,
+            channels,
         })
     }
 
@@ -619,10 +1085,12 @@ impl SyncEngine {
             match self.api.push_like(&cred, &track.video_id, liked).await {
                 Ok(()) => {
                     if liked {
-                        sqlx::query("UPDATE liked_songs SET sync_status = 'synced' WHERE video_id = ?1")
-                            .bind(&track.video_id)
-                            .execute(&self.pool)
-                            .await?;
+                        sqlx::query(
+                            "UPDATE liked_songs SET sync_status = 'synced' WHERE video_id = ?1",
+                        )
+                        .bind(&track.video_id)
+                        .execute(&self.pool)
+                        .await?;
                     }
                     self.emit("synced", None);
                 }
@@ -705,11 +1173,16 @@ impl SyncEngine {
         let source: String = row.try_get("source")?;
         let ytm_id: Option<String> = row.try_get("ytm_playlist_id")?;
 
-        let mut new_sync_status = if source == "ytm" { "pending_push" } else { "local" };
+        let mut new_sync_status = if source == "ytm" {
+            "pending_push"
+        } else {
+            "local"
+        };
         if source == "ytm" {
-            if let (Some(cred), Some(remote_id)) =
-                (self.creds.load_secret(YTM_CREDENTIAL_KEY)?, ytm_id.as_deref())
-            {
+            if let (Some(cred), Some(remote_id)) = (
+                self.creds.load_secret(YTM_CREDENTIAL_KEY)?,
+                ytm_id.as_deref(),
+            ) {
                 match self.api.rename_playlist(&cred, remote_id, new_name).await {
                     Ok(()) => new_sync_status = "synced",
                     Err(AppError::AuthExpired) => {
@@ -741,9 +1214,10 @@ impl SyncEngine {
         let ytm_id: Option<String> = row.try_get("ytm_playlist_id")?;
 
         if source == "ytm" {
-            if let (Some(cred), Some(remote_id)) =
-                (self.creds.load_secret(YTM_CREDENTIAL_KEY)?, ytm_id.as_deref())
-            {
+            if let (Some(cred), Some(remote_id)) = (
+                self.creds.load_secret(YTM_CREDENTIAL_KEY)?,
+                ytm_id.as_deref(),
+            ) {
                 match self.api.delete_playlist(&cred, remote_id).await {
                     Ok(()) => {}
                     Err(AppError::AuthExpired) => {
@@ -784,12 +1258,17 @@ impl SyncEngine {
         .await?;
 
         let mut set_video_id: Option<String> = None;
-        let mut sync_status = if source == "ytm" { "pending_push" } else { "local" };
+        let mut sync_status = if source == "ytm" {
+            "pending_push"
+        } else {
+            "local"
+        };
 
         if source == "ytm" {
-            if let (Some(cred), Some(remote_id)) =
-                (self.creds.load_secret(YTM_CREDENTIAL_KEY)?, ytm_id.as_deref())
-            {
+            if let (Some(cred), Some(remote_id)) = (
+                self.creds.load_secret(YTM_CREDENTIAL_KEY)?,
+                ytm_id.as_deref(),
+            ) {
                 match self
                     .api
                     .add_track_to_playlist(&cred, remote_id, &track.video_id)
@@ -860,17 +1339,13 @@ impl SyncEngine {
         .flatten();
 
         if source == "ytm" {
-            if let (Some(cred), Some(remote_id)) =
-                (self.creds.load_secret(YTM_CREDENTIAL_KEY)?, ytm_id.as_deref())
-            {
+            if let (Some(cred), Some(remote_id)) = (
+                self.creds.load_secret(YTM_CREDENTIAL_KEY)?,
+                ytm_id.as_deref(),
+            ) {
                 match self
                     .api
-                    .remove_track_from_playlist(
-                        &cred,
-                        remote_id,
-                        video_id,
-                        set_video_id.as_deref(),
-                    )
+                    .remove_track_from_playlist(&cred, remote_id, video_id, set_video_id.as_deref())
                     .await
                 {
                     Ok(()) => {}
@@ -893,6 +1368,7 @@ impl SyncEngine {
     /// Pushes all pending local likes & YTM playlist mutations first, then pulls remote YTM state.
     /// Local playlists (`source = 'local'`) are never pushed or overwritten.
     pub async fn reconcile_two_way(&self) -> Result<(), AppError> {
+        self.apply_stored_auth_context();
         let Some(cred) = self.creds.load_secret(YTM_CREDENTIAL_KEY)? else {
             self.emit("idle", None);
             return Ok(());
@@ -909,10 +1385,12 @@ impl SyncEngine {
             let video_id: String = row.try_get("video_id")?;
             match self.api.push_like(&cred, &video_id, true).await {
                 Ok(()) => {
-                    sqlx::query("UPDATE liked_songs SET sync_status = 'synced' WHERE video_id = ?1")
-                        .bind(&video_id)
-                        .execute(&self.pool)
-                        .await?;
+                    sqlx::query(
+                        "UPDATE liked_songs SET sync_status = 'synced' WHERE video_id = ?1",
+                    )
+                    .bind(&video_id)
+                    .execute(&self.pool)
+                    .await?;
                 }
                 Err(AppError::AuthExpired) => {
                     self.handle_ytm_error(AppError::AuthExpired)?;
@@ -1000,10 +1478,87 @@ impl SyncEngine {
             .bind(&remote.ytm_playlist_id)
             .execute(&self.pool)
             .await?;
+
+            if let Some(pid) =
+                sqlx::query_scalar::<_, i64>("SELECT id FROM playlists WHERE ytm_playlist_id = ?1")
+                    .bind(&remote.ytm_playlist_id)
+                    .fetch_optional(&self.pool)
+                    .await?
+            {
+                sqlx::query(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND sync_status = 'synced'",
+                )
+                .bind(pid)
+                .execute(&self.pool)
+                .await?;
+
+                for (pos, rt) in remote.tracks.iter().enumerate() {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO playlist_tracks (
+                            playlist_id, video_id, title, artist, album, duration_sec,
+                            thumbnail_url, position, set_video_id, sync_status
+                        )
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'synced')
+                        ON CONFLICT(playlist_id, video_id) DO UPDATE SET
+                            title = excluded.title,
+                            artist = excluded.artist,
+                            album = excluded.album,
+                            duration_sec = excluded.duration_sec,
+                            thumbnail_url = excluded.thumbnail_url,
+                            position = excluded.position,
+                            set_video_id = COALESCE(excluded.set_video_id, playlist_tracks.set_video_id),
+                            sync_status = 'synced'
+                        "#,
+                    )
+                    .bind(pid)
+                    .bind(&rt.track.video_id)
+                    .bind(&rt.track.title)
+                    .bind(&rt.track.artist)
+                    .bind(&rt.track.album)
+                    .bind(rt.track.duration_sec as i64)
+                    .bind(&rt.track.thumbnail_url)
+                    .bind(pos as i64)
+                    .bind(&rt.set_video_id)
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
         }
 
         self.emit("synced", None);
         Ok(())
+    }
+
+    /// Lists tracks in a playlist ordered by `position ASC`.
+    pub async fn get_playlist_tracks(
+        &self,
+        playlist_id: i64,
+    ) -> Result<Vec<TrackMetadata>, AppError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT video_id, title, artist, album, duration_sec, thumbnail_url
+            FROM playlist_tracks
+            WHERE playlist_id = ?1
+            ORDER BY position ASC
+            "#,
+        )
+        .bind(playlist_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(TrackMetadata {
+                video_id: r.try_get("video_id")?,
+                title: r.try_get("title")?,
+                artist: r.try_get("artist")?,
+                album: r.try_get("album")?,
+                duration_sec: r.try_get::<i64, _>("duration_sec")?.max(0) as u64,
+                thumbnail_url: r.try_get("thumbnail_url")?,
+            });
+        }
+        Ok(out)
     }
 
     /// Lists all playlists (`local` and `ytm`) with track counts.
@@ -1051,7 +1606,10 @@ mod tests {
 
     impl CredentialStore for InMemoryCreds {
         fn save_secret(&self, key: &str, value: &str) -> Result<(), AppError> {
-            self.map.lock().unwrap().insert(key.to_string(), value.to_string());
+            self.map
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), value.to_string());
             Ok(())
         }
         fn load_secret(&self, key: &str) -> Result<Option<String>, AppError> {
@@ -1100,7 +1658,12 @@ mod tests {
 
     #[async_trait]
     impl YtmWriteApi for MockYtmApi {
-        async fn push_like(&self, _cred: &str, video_id: &str, liked: bool) -> Result<(), AppError> {
+        async fn push_like(
+            &self,
+            _cred: &str,
+            video_id: &str,
+            liked: bool,
+        ) -> Result<(), AppError> {
             if self.fail_auth {
                 return Err(AppError::AuthExpired);
             }
@@ -1125,11 +1688,19 @@ mod tests {
             Ok("VL_MOCK_1".to_string())
         }
 
-        async fn rename_playlist(&self, _cred: &str, id: &str, new_title: &str) -> Result<(), AppError> {
+        async fn rename_playlist(
+            &self,
+            _cred: &str,
+            id: &str,
+            new_title: &str,
+        ) -> Result<(), AppError> {
             if self.fail_auth {
                 return Err(AppError::AuthExpired);
             }
-            self.ops.lock().unwrap().push(format!("rename:{id}:{new_title}"));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(format!("rename:{id}:{new_title}"));
             Ok(())
         }
 
@@ -1150,7 +1721,10 @@ mod tests {
             if self.fail_auth {
                 return Err(AppError::AuthExpired);
             }
-            self.ops.lock().unwrap().push(format!("add:{id}:{video_id}"));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(format!("add:{id}:{video_id}"));
             Ok(Some(format!("SET_{video_id}")))
         }
 
@@ -1202,7 +1776,10 @@ mod tests {
 
         engine.toggle_like_song(&track("l1"), true).await.unwrap();
         engine.toggle_like_song(&track("l2"), true).await.unwrap();
-        let local_pl = engine.create_playlist("My Local Mix", "local").await.unwrap();
+        let local_pl = engine
+            .create_playlist("My Local Mix", "local")
+            .await
+            .unwrap();
         assert_eq!(local_pl.source, "local");
 
         engine.connect_and_merge_likes("COOKIE=123").await.unwrap();
@@ -1218,12 +1795,11 @@ mod tests {
                 .unwrap();
         assert_eq!(statuses, vec!["synced", "synced"]);
 
-        let pl_source: String =
-            sqlx::query_scalar("SELECT source FROM playlists WHERE id = ?1")
-                .bind(local_pl.id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let pl_source: String = sqlx::query_scalar("SELECT source FROM playlists WHERE id = ?1")
+            .bind(local_pl.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(pl_source, "local");
     }
 
@@ -1237,7 +1813,10 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let engine = SyncEngine::new(pool.clone(), creds, api, sink.clone());
 
-        engine.toggle_like_song(&track("v_pending"), true).await.unwrap();
+        engine
+            .toggle_like_song(&track("v_pending"), true)
+            .await
+            .unwrap();
 
         let status: String =
             sqlx::query_scalar("SELECT sync_status FROM liked_songs WHERE video_id = 'v_pending'")
@@ -1262,8 +1841,14 @@ mod tests {
 
         let pl = engine.create_playlist("Initial YTM", "ytm").await.unwrap();
         engine.rename_playlist(pl.id, "Renamed YTM").await.unwrap();
-        engine.add_track_to_playlist(pl.id, &track("t1")).await.unwrap();
-        engine.remove_track_from_playlist(pl.id, "t1").await.unwrap();
+        engine
+            .add_track_to_playlist(pl.id, &track("t1"))
+            .await
+            .unwrap();
+        engine
+            .remove_track_from_playlist(pl.id, "t1")
+            .await
+            .unwrap();
         engine.reconcile_two_way().await.unwrap();
         engine.delete_playlist(pl.id).await.unwrap();
 
@@ -1274,5 +1859,62 @@ mod tests {
         assert!(ops.contains(&"remove:VL_MOCK_1:t1:SET_t1".to_string()));
         assert!(ops.contains(&"fetch_playlists".to_string()));
         assert!(ops.contains(&"delete:VL_MOCK_1".to_string()));
+    }
+
+    #[test]
+    fn parse_account_channels_and_selection_encoding_extracts_brand_channels() {
+        let menu = serde_json::json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "runs": [{ "text": "Naufal Personal" }] },
+                                    "email": { "runs": [{ "text": "naufal@example.com" }] },
+                                    "channelHandle": { "runs": [{ "text": "@naufal" }] },
+                                    "accountPhoto": { "thumbnails": [{ "url": "//yt3.ggpht.com/avatar.jpg" }] }
+                                }
+                            },
+                            "sections": [{
+                                "multiPageMenuSectionRenderer": {
+                                    "items": [{
+                                        "accountItemRenderer": {
+                                            "accountName": { "simpleText": "Nocturne Studio" },
+                                            "accountByline": { "simpleText": "@nocturne" },
+                                            "isSelected": false,
+                                            "serviceEndpoint": {
+                                                "selectActiveIdentityEndpoint": {
+                                                    "supportedTokens": [{
+                                                        "pageIdToken": { "pageId": "10987654321" }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }]
+        });
+
+        let channels = parse_account_channels_from_menu(&menu, 0);
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].account_name, "Naufal Personal");
+        assert_eq!(
+            channels[0].account_photo,
+            "https://yt3.ggpht.com/avatar.jpg"
+        );
+        assert_eq!(channels[1].account_name, "Nocturne Studio");
+        assert_eq!(channels[1].page_id.as_deref(), Some("10987654321"));
+
+        let encoded = encode_auth_selection(1, Some("10987654321"));
+        assert_eq!(
+            decode_auth_selection(Some(&encoded)),
+            (1, Some("10987654321".to_string()))
+        );
+        assert_eq!(decode_auth_selection(Some("2")), (2, None));
     }
 }

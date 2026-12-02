@@ -1,7 +1,9 @@
 use std::ffi::c_void;
 use std::time::Duration;
 
-use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
+use souvlaki::{
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+};
 use tokio::sync::mpsc;
 
 use crate::audio::worker::AudioCommand;

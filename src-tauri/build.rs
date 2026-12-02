@@ -11,16 +11,25 @@ fn main() {
         format!("binaries/yt-dlp-{target}")
     };
     let ytdlp_path = Path::new(&ytdlp_filename);
+    let botguard_filename = if target.contains("windows") {
+        format!("binaries/rustypipe-botguard-{target}.exe")
+    } else {
+        format!("binaries/rustypipe-botguard-{target}")
+    };
+    let botguard_path = Path::new(&botguard_filename);
 
     println!("cargo:rerun-if-changed={}", libmpv_path.display());
     println!("cargo:rerun-if-changed={}", ytdlp_path.display());
+    println!("cargo:rerun-if-changed={}", botguard_path.display());
 
     // In debug builds (such as `cargo test` / `cargo check`), allow building without
     // manually downloaded runtime binaries unless NOCTURNE_REQUIRE_BINARIES is set.
     let allow_missing_binaries =
         profile == "debug" && std::env::var_os("NOCTURNE_REQUIRE_BINARIES").is_none();
 
-    if allow_missing_binaries && (!libmpv_path.exists() || !ytdlp_path.exists()) {
+    if allow_missing_binaries
+        && (!libmpv_path.exists() || !ytdlp_path.exists() || !botguard_path.exists())
+    {
         let mut override_config = match std::env::var("TAURI_CONFIG") {
             Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
                 .unwrap_or_else(|_| serde_json::json!({})),
@@ -37,7 +46,7 @@ fn main() {
             if !libmpv_path.exists() {
                 bundle_obj.insert("resources".to_string(), serde_json::Value::Null);
             }
-            if !ytdlp_path.exists() {
+            if !ytdlp_path.exists() || !botguard_path.exists() {
                 bundle_obj.insert("externalBin".to_string(), serde_json::Value::Null);
             }
         }

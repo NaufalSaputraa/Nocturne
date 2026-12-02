@@ -1,6 +1,6 @@
+use async_trait::async_trait;
 use std::path::PathBuf;
 use std::process::Stdio;
-use async_trait::async_trait;
 use tokio::process::Command;
 
 use crate::extractor::cache::STREAM_TTL_SECS;
@@ -23,15 +23,26 @@ impl YtdlpSidecar {
     /// Resolves the default `yt-dlp` executable from `resource_dir/binaries` if present,
     /// otherwise falls back to `yt-dlp` on `PATH`.
     pub fn resolve_default(resource_dir: Option<&std::path::Path>) -> Self {
-        let exe_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+        let exe_name = if cfg!(windows) {
+            "yt-dlp.exe"
+        } else {
+            "yt-dlp"
+        };
+        let triple_name = if cfg!(windows) {
+            "yt-dlp-x86_64-pc-windows-msvc.exe"
+        } else {
+            "yt-dlp"
+        };
         if let Some(dir) = resource_dir {
-            let bundled = dir.join("binaries").join(exe_name);
-            if bundled.exists() {
-                return Self::new(bundled);
-            }
-            let direct = dir.join(exe_name);
-            if direct.exists() {
-                return Self::new(direct);
+            for candidate in [
+                dir.join("binaries").join(exe_name),
+                dir.join(exe_name),
+                dir.join("binaries").join(triple_name),
+                dir.join(triple_name),
+            ] {
+                if candidate.exists() {
+                    return Self::new(candidate);
+                }
             }
         }
         Self::new(PathBuf::from(exe_name))
@@ -80,9 +91,7 @@ impl YtdlpSidecar {
     /// Runs `yt-dlp -U` to update the sidecar binary in-place and returns the output summary.
     pub async fn update_ytdlp_binary(&self) -> Result<String, AppError> {
         let mut cmd = Command::new(&self.binary_path);
-        cmd.arg("-U")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.arg("-U").stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -99,9 +108,7 @@ impl YtdlpSidecar {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
         if !output.status.success() {
-            return Err(AppError::Extraction(format!(
-                "yt-dlp -U failed: {stderr}"
-            )));
+            return Err(AppError::Extraction(format!("yt-dlp -U failed: {stderr}")));
         }
 
         Ok(if stdout.is_empty() { stderr } else { stdout })
@@ -119,6 +126,12 @@ impl FallbackStreamProvider for YtdlpSidecar {
             "-g",
             "--no-playlist",
             "--no-warnings",
+            "--no-config",
+            "--no-check-certificates",
+            "--extractor-args",
+            "youtube:player_client=default,-tv_downgraded",
+            "--socket-timeout",
+            "10",
             &target_url,
         ])
         .stdout(Stdio::piped())
@@ -170,6 +183,7 @@ impl FallbackStreamProvider for YtdlpSidecar {
             perceptual_loudness_db: None,
             source: StreamSource::YtdlpFallback,
             expires_at_unix: now + STREAM_TTL_SECS,
+            user_agent: None,
         })
     }
 }

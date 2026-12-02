@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+/// Audio output device descriptor reported by `libmpv`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub description: String,
+}
+
 /// Canonical metadata describing an audio track across catalog, queue, and persistence layers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackMetadata {
@@ -14,6 +22,7 @@ pub struct TrackMetadata {
 /// Provenance of a resolved audio stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamSource {
+    YtMusic,
     Rustypipe,
     YtdlpFallback,
     LocalFile,
@@ -28,6 +37,8 @@ pub struct StreamInfo {
     pub perceptual_loudness_db: Option<f32>,
     pub source: StreamSource,
     pub expires_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
 }
 
 /// Periodic (500ms) and transition-immediate playback synchronization event payload.
@@ -82,6 +93,24 @@ pub struct LyricLine {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<Vec<LyricWord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_words: Option<Vec<LyricWord>>,
+}
+
+fn default_playback_speed() -> f64 {
+    1.0
+}
+
+fn default_eq_gains() -> Vec<f32> {
+    vec![0.0; 10]
+}
+
+fn default_audio_engine() -> String {
+    "native".to_string()
 }
 
 /// Persisted application settings stored in SQLite `app_settings`.
@@ -96,6 +125,12 @@ pub struct PersistedSettings {
     pub discord_rpc_enabled: bool,
     pub prefer_ytdlp: bool,
     pub close_to_tray: bool,
+    #[serde(default = "default_playback_speed")]
+    pub playback_speed: f64,
+    #[serde(default = "default_eq_gains")]
+    pub eq_gains: Vec<f32>,
+    #[serde(default = "default_audio_engine")]
+    pub audio_engine: String,
 }
 
 impl Default for PersistedSettings {
@@ -110,6 +145,9 @@ impl Default for PersistedSettings {
             discord_rpc_enabled: true,
             prefer_ytdlp: false,
             close_to_tray: false,
+            playback_speed: default_playback_speed(),
+            eq_gains: default_eq_gains(),
+            audio_engine: default_audio_engine(),
         }
     }
 }
@@ -130,17 +168,43 @@ pub struct StorageStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineDiagnostics {
     pub mpv_active: bool,
+    #[serde(default)]
+    pub native_engine_active: bool,
+    #[serde(default)]
+    pub active_audio_engine: String,
     pub ytdlp_available: bool,
     pub ytdlp_version: String,
     pub prefer_ytdlp: bool,
     pub memory_cache_entries: usize,
 }
 
-/// Current YouTube Music authentication & sync status.
+/// Discovered YouTube Music brand/personal channel under a Google session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YtmAccountChannel {
+    pub account_index: u32,
+    pub account_name: String,
+    pub account_photo: String,
+    pub channel_handle: String,
+    pub email: String,
+    pub page_id: Option<String>,
+    pub is_selected: bool,
+}
+
+/// Current YouTube Music authentication & sync status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct YtmAccountStatus {
     pub connected: bool,
     pub pending_sync_count: i64,
+    #[serde(default)]
+    pub account_name: Option<String>,
+    #[serde(default)]
+    pub account_email: Option<String>,
+    #[serde(default)]
+    pub account_photo: Option<String>,
+    #[serde(default)]
+    pub active_auth_user: u32,
+    #[serde(default)]
+    pub channels: Vec<YtmAccountChannel>,
 }
 
 /// Synced lyrics response including source identifier and per-track timing offset.
@@ -158,6 +222,20 @@ pub struct DownloadProgressPayload {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub status: String,
+}
+
+/// Snapshot of an item in the in-memory offline download queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadQueueItem {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub thumbnail_url: String,
+    pub quality: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub status: String,
+    pub error: Option<String>,
 }
 
 /// Two-way YouTube Music synchronization status event payload.
@@ -248,6 +326,87 @@ impl From<AppError> for String {
     fn from(err: AppError) -> Self {
         err.to_string()
     }
+}
+
+/// Real-time playback & stream diagnostics ("Stats for Nerds").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamTelemetry {
+    pub video_id: String,
+    pub source_tier: String,
+    pub codec: String,
+    pub bitrate_kbps: u32,
+    pub sample_rate_hz: u32,
+    pub itag: Option<u32>,
+    pub content_length_bytes: Option<u64>,
+    pub duration_sec: Option<f64>,
+    pub stream_host: Option<String>,
+    pub memory_cached: bool,
+    pub disk_cached: bool,
+    pub primary_circuit_open: bool,
+    pub mpv_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DayPlayCount {
+    pub day: String,
+    pub play_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackPlayStat {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub thumbnail_url: String,
+    pub play_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtistPlayStat {
+    pub artist: String,
+    pub thumbnail_url: String,
+    pub play_count: i64,
+}
+
+/// Aggregated local SQLite listening activity summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListeningStatsSummary {
+    pub days: u32,
+    pub total_plays: i64,
+    pub unique_tracks: i64,
+    pub unique_artists: i64,
+    pub estimated_minutes: i64,
+    pub daily_counts: Vec<DayPlayCount>,
+    pub heatmap_days: Vec<DayPlayCount>,
+    pub top_tracks: Vec<TrackPlayStat>,
+    pub top_artists: Vec<ArtistPlayStat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreakDayActivity {
+    pub day: String,
+    pub played: bool,
+    pub play_count: i64,
+}
+
+/// Consecutive daily listening streak derived from local `play_history` dates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListeningStreakSummary {
+    pub current_streak: u32,
+    pub longest_streak: u32,
+    pub played_today: bool,
+    pub at_risk: bool,
+    pub total_active_days: u32,
+    pub recent_7_days: Vec<StreakDayActivity>,
+}
+
+/// Dynamic smart playlist derived from local SQLite listening patterns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmartPlaylistSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub tracks: Vec<TrackMetadata>,
 }
 
 #[cfg(test)]

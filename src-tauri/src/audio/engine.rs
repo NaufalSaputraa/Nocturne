@@ -1,9 +1,9 @@
-use std::ffi::{c_char, c_double, c_int, c_void, CString};
+use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 
 use libloading::{Library, Symbol};
 
-use crate::models::AppError;
+use crate::models::{AppError, AudioDeviceInfo, StreamSource};
 
 /// Snapshot of live backend playback state polled by the audio worker.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -14,6 +14,7 @@ pub struct BackendState {
     pub is_buffering: bool,
     pub eof_reached: bool,
     pub playback_failed: bool,
+    pub gapless_advanced: bool,
 }
 
 /// Configures Windows DLL search paths so `libmpv-2.dll` bundled inside Tauri's
@@ -77,6 +78,35 @@ pub fn compute_preamp_volume_scale(
     }
 }
 
+/// Standard 10-band equalizer center frequencies (Hz).
+pub const EQ_BAND_FREQUENCIES: [u32; 10] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+/// Formats a 10-band EQ gain array (in dB, clamped to `[-12.0, 12.0]`) into an mpv `lavfi` filter string.
+/// Returns `None` when all bands are effectively flat (`|gain| <= 0.05`).
+pub fn build_eq_lavfi_filter(gains_db: &[f32]) -> Option<String> {
+    let filters: Vec<String> = EQ_BAND_FREQUENCIES
+        .iter()
+        .zip(gains_db.iter())
+        .filter_map(|(&freq, &gain)| {
+            let clamped = if gain.is_finite() {
+                gain.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
+            if clamped.abs() <= 0.05 {
+                None
+            } else {
+                Some(format!("equalizer=f={freq}:t=q:w=1.4:g={clamped:.1}"))
+            }
+        })
+        .collect();
+    if filters.is_empty() {
+        None
+    } else {
+        Some(format!("lavfi=[{}]", filters.join(",")))
+    }
+}
+
 /// Abstraction over the audio playback backend so worker logic can be unit-tested
 /// without requiring a live `libmpv-2.dll` binary in headless environments.
 pub trait AudioBackend: Send {
@@ -86,14 +116,66 @@ pub trait AudioBackend: Send {
         preamp_scale: f64,
         initial_volume: f32,
     ) -> Result<(), AppError>;
+    #[allow(clippy::too_many_arguments)]
+    fn load_track_stream(
+        &mut self,
+        _video_id: &str,
+        _quality: &str,
+        url: &str,
+        _source: StreamSource,
+        _user_agent: Option<&str>,
+        preamp_scale: f64,
+        initial_volume: f32,
+    ) -> Result<(), AppError> {
+        self.load_and_play(url, preamp_scale, initial_volume)
+    }
+    fn append_next(&mut self, _url: &str) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn append_next_stream(
+        &mut self,
+        _video_id: &str,
+        _quality: &str,
+        url: &str,
+        _source: StreamSource,
+        _user_agent: Option<&str>,
+        _preamp_scale: f64,
+    ) -> Result<(), AppError> {
+        self.append_next(url)
+    }
+    fn clear_queued_next(&mut self) -> Result<(), AppError> {
+        Ok(())
+    }
     fn set_paused(&mut self, paused: bool) -> Result<(), AppError>;
     fn seek_ms(&mut self, position_ms: u64) -> Result<(), AppError>;
     fn set_volume(&mut self, volume: f32, preamp_scale: f64) -> Result<(), AppError>;
+    fn set_speed(&mut self, _speed: f64) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn set_equalizer(&mut self, _gains_db: &[f32]) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn list_audio_devices(&mut self) -> Vec<AudioDeviceInfo> {
+        vec![AudioDeviceInfo {
+            name: "auto".to_string(),
+            description: "Default System Output".to_string(),
+        }]
+    }
+    fn set_audio_device(&mut self, _device_name: &str) -> Result<(), AppError> {
+        Ok(())
+    }
     fn stop(&mut self) -> Result<(), AppError>;
     fn poll_state(&mut self) -> BackendState;
+    fn set_engine_mode(&mut self, _mode: &str) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn active_engine_name(&self) -> &'static str {
+        "mpv"
+    }
 }
 
 const MPV_FORMAT_FLAG: c_int = 3;
+const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
 type MpvCreateFn = unsafe extern "C" fn() -> *mut c_void;
@@ -106,6 +188,10 @@ type MpvSetPropertyFn =
     unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
 type MpvGetPropertyFn =
     unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+type MpvGetPropertyStringFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+type MpvSetPropertyStringFn =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+type MpvFreeFn = unsafe extern "C" fn(*mut c_void);
 
 /// Isolated `libmpv-2.dll` audio engine loaded dynamically via `libloading`.
 pub struct MpvAudioEngine {
@@ -115,8 +201,15 @@ pub struct MpvAudioEngine {
     mpv_command: MpvCommandFn,
     mpv_set_property: MpvSetPropertyFn,
     mpv_get_property: MpvGetPropertyFn,
+    mpv_get_property_string: MpvGetPropertyStringFn,
+    mpv_set_property_string: MpvSetPropertyStringFn,
+    mpv_free: MpvFreeFn,
     has_active_track: bool,
+    awaiting_load_start: bool,
+    queued_next_armed: bool,
     pending_volume: Option<f64>,
+    last_duration_ms: u64,
+    last_position_ms: u64,
 }
 
 // SAFETY: `MpvAudioEngine` is exclusively owned by the single-threaded audio worker actor
@@ -191,6 +284,15 @@ impl MpvAudioEngine {
             let mpv_get_property: MpvGetPropertyFn = *lib
                 .get(b"mpv_get_property\0")
                 .map_err(|e| AppError::Audio(format!("mpv_get_property missing: {e}")))?;
+            let mpv_get_property_string: MpvGetPropertyStringFn = *lib
+                .get(b"mpv_get_property_string\0")
+                .map_err(|e| AppError::Audio(format!("mpv_get_property_string missing: {e}")))?;
+            let mpv_set_property_string: MpvSetPropertyStringFn = *lib
+                .get(b"mpv_set_property_string\0")
+                .map_err(|e| AppError::Audio(format!("mpv_set_property_string missing: {e}")))?;
+            let mpv_free: MpvFreeFn = *lib
+                .get(b"mpv_free\0")
+                .map_err(|e| AppError::Audio(format!("mpv_free missing: {e}")))?;
 
             let handle = mpv_create();
             if handle.is_null() {
@@ -201,9 +303,21 @@ impl MpvAudioEngine {
                 ("vo", "null"),
                 ("vid", "no"),
                 ("idle", "yes"),
+                ("keep-open", "yes"),
                 ("gapless-audio", "yes"),
+                ("prefetch-playlist", "yes"),
                 ("ytdl", "no"),
                 ("cache", "yes"),
+                ("cache-secs", "120"),
+                ("demuxer-max-bytes", "33554432"),
+                ("demuxer-max-back-bytes", "16777216"),
+                ("demuxer-readahead-secs", "30"),
+                ("network-timeout", "15"),
+                (
+                    "stream-lavf-o",
+                    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+                ),
+                ("audio-buffer", "0.2"),
                 ("volume-max", "150"),
                 ("tls-verify", "no"),
                 ("terminal", "yes"),
@@ -229,8 +343,15 @@ impl MpvAudioEngine {
                 mpv_command,
                 mpv_set_property,
                 mpv_get_property,
+                mpv_get_property_string,
+                mpv_set_property_string,
+                mpv_free,
                 has_active_track: false,
+                awaiting_load_start: false,
+                queued_next_armed: false,
                 pending_volume: None,
+                last_duration_ms: 0,
+                last_position_ms: 0,
             })
         }
     }
@@ -328,6 +449,25 @@ impl MpvAudioEngine {
             None
         }
     }
+
+    fn get_i64(&self, name: &str) -> Option<i64> {
+        let c_name = CString::new(name).ok()?;
+        let mut val: i64 = 0;
+        // SAFETY: Passing a valid pointer to `val` for `MPV_FORMAT_INT64`.
+        let rc = unsafe {
+            (self.mpv_get_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&mut val as *mut i64).cast(),
+            )
+        };
+        if rc >= 0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
 }
 
 impl Drop for MpvAudioEngine {
@@ -347,10 +487,27 @@ impl AudioBackend for MpvAudioEngine {
         preamp_scale: f64,
         initial_volume: f32,
     ) -> Result<(), AppError> {
+        self.queued_next_armed = false;
+        self.awaiting_load_start = true;
+        self.last_duration_ms = 0;
+        self.last_position_ms = 0;
         self.run_command(&["loadfile", url, "replace"])?;
         self.set_paused(false)?;
         self.has_active_track = true;
         let _ = self.set_volume(initial_volume, preamp_scale);
+        Ok(())
+    }
+
+    fn append_next(&mut self, url: &str) -> Result<(), AppError> {
+        let _ = self.run_command(&["playlist-clear"]);
+        self.run_command(&["loadfile", url, "append"])?;
+        self.queued_next_armed = true;
+        Ok(())
+    }
+
+    fn clear_queued_next(&mut self) -> Result<(), AppError> {
+        self.queued_next_armed = false;
+        let _ = self.run_command(&["playlist-clear"]);
         Ok(())
     }
 
@@ -380,8 +537,64 @@ impl AudioBackend for MpvAudioEngine {
         }
     }
 
+    fn set_speed(&mut self, speed: f64) -> Result<(), AppError> {
+        let clamped = if speed.is_finite() {
+            speed.clamp(0.25, 3.0)
+        } else {
+            1.0
+        };
+        self.set_double("speed", clamped)
+    }
+
+    fn set_equalizer(&mut self, gains_db: &[f32]) -> Result<(), AppError> {
+        match build_eq_lavfi_filter(gains_db) {
+            Some(filter) => self.run_command(&["af", "set", &filter]),
+            None => self.run_command(&["af", "clr", ""]),
+        }
+    }
+
+    fn list_audio_devices(&mut self) -> Vec<AudioDeviceInfo> {
+        let Ok(c_name) = CString::new("audio-device-list") else {
+            return Vec::new();
+        };
+        // SAFETY: `self.handle` is valid and `c_name` is null-terminated.
+        let ptr = unsafe { (self.mpv_get_property_string)(self.handle, c_name.as_ptr()) };
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: `ptr` is a valid C string allocated by libmpv and freed below.
+        let json_str = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { (self.mpv_free)(ptr.cast()) };
+        serde_json::from_str::<Vec<AudioDeviceInfo>>(&json_str).unwrap_or_default()
+    }
+
+    fn set_audio_device(&mut self, device_name: &str) -> Result<(), AppError> {
+        let target = if device_name.trim().is_empty() {
+            "auto"
+        } else {
+            device_name.trim()
+        };
+        let c_name = CString::new("audio-device").map_err(|e| AppError::Audio(e.to_string()))?;
+        let c_val = CString::new(target).map_err(|e| AppError::Audio(e.to_string()))?;
+        // SAFETY: Both CStrings are valid null-terminated UTF-8 strings.
+        let rc =
+            unsafe { (self.mpv_set_property_string)(self.handle, c_name.as_ptr(), c_val.as_ptr()) };
+        if rc < 0 {
+            return Err(AppError::Audio(format!(
+                "mpv set audio-device({target}) failed ({rc})"
+            )));
+        }
+        Ok(())
+    }
+
     fn stop(&mut self) -> Result<(), AppError> {
         self.has_active_track = false;
+        self.awaiting_load_start = false;
+        self.queued_next_armed = false;
+        self.last_duration_ms = 0;
+        self.last_position_ms = 0;
         self.run_command(&["stop"])
     }
 
@@ -391,24 +604,72 @@ impl AudioBackend for MpvAudioEngine {
                 self.pending_volume = None;
             }
         }
+        let mut gapless_advanced = false;
+        if self.queued_next_armed && self.get_i64("playlist-pos").unwrap_or(0) >= 1 {
+            self.queued_next_armed = false;
+            self.awaiting_load_start = false;
+            let _ = self.run_command(&["playlist-remove", "0"]);
+            self.last_duration_ms = 0;
+            self.last_position_ms = 0;
+            gapless_advanced = true;
+        }
         let pos_sec = self.get_double("time-pos").unwrap_or(0.0).max(0.0);
         let dur_sec = self.get_double("duration").unwrap_or(0.0).max(0.0);
+        let pos_ms = (pos_sec * 1000.0) as u64;
+        let dur_ms = (dur_sec * 1000.0) as u64;
         let paused = self.get_flag("pause").unwrap_or(true);
         let buffering = self.get_flag("paused-for-cache").unwrap_or(false);
-        let eof = self.has_active_track && self.get_flag("eof-reached").unwrap_or(false);
+        let eof_flag = self.get_flag("eof-reached").unwrap_or(false);
         let idle_active = self.get_flag("idle-active").unwrap_or(false);
-        let playback_failed = self.has_active_track && idle_active && dur_sec == 0.0 && !eof;
-        if playback_failed {
+
+        if self.awaiting_load_start {
+            if dur_ms > 0 && !eof_flag && pos_ms < 5_000 {
+                self.awaiting_load_start = false;
+            } else if idle_active && !eof_flag {
+                // New load failed immediately before opening.
+                self.awaiting_load_start = false;
+            } else {
+                return BackendState {
+                    position_ms: 0,
+                    duration_ms: 0,
+                    is_playing: false,
+                    is_buffering: true,
+                    eof_reached: false,
+                    playback_failed: false,
+                    gapless_advanced: false,
+                };
+            }
+        }
+
+        if dur_ms > 0 {
+            self.last_duration_ms = dur_ms;
+        }
+        if pos_ms > 0 {
+            self.last_position_ms = pos_ms;
+        }
+        let raw_eof = !gapless_advanced && self.has_active_track && eof_flag;
+        let near_natural_end = !gapless_advanced
+            && self.has_active_track
+            && idle_active
+            && self.last_duration_ms > 2_000
+            && self.last_position_ms.saturating_add(3_000) >= self.last_duration_ms;
+        let eof = raw_eof || near_natural_end;
+        let playback_failed =
+            !gapless_advanced && self.has_active_track && idle_active && dur_sec == 0.0 && !eof;
+        if gapless_advanced {
+            self.has_active_track = true;
+        } else if eof || playback_failed {
             self.has_active_track = false;
         }
 
         BackendState {
-            position_ms: (pos_sec * 1000.0) as u64,
-            duration_ms: (dur_sec * 1000.0) as u64,
+            position_ms: pos_ms,
+            duration_ms: dur_ms,
             is_playing: self.has_active_track && !paused && !eof,
             is_buffering: buffering,
             eof_reached: eof,
             playback_failed,
+            gapless_advanced,
         }
     }
 }

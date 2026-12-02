@@ -51,8 +51,7 @@ impl SessionPersistence {
             .current_track
             .as_ref()
             .and_then(|t| serde_json::to_string(t).ok());
-        let queue_json =
-            serde_json::to_string(&session.queue).unwrap_or_else(|_| "[]".to_string());
+        let queue_json = serde_json::to_string(&session.queue).unwrap_or_else(|_| "[]".to_string());
 
         sqlx::query(
             r#"
@@ -77,7 +76,11 @@ impl SessionPersistence {
         .bind(queue_json)
         .bind(if session.shuffle { 1_i64 } else { 0_i64 })
         .bind(&session.repeat_mode)
-        .bind(if session.autoplay_enabled { 1_i64 } else { 0_i64 })
+        .bind(if session.autoplay_enabled {
+            1_i64
+        } else {
+            0_i64
+        })
         .bind(session.volume as f64)
         .execute(&self.pool)
         .await?;
@@ -108,8 +111,7 @@ impl SessionPersistence {
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok());
         let queue_json: String = row.try_get("queue_json")?;
-        let queue: Vec<TrackMetadata> =
-            serde_json::from_str(&queue_json).unwrap_or_default();
+        let queue: Vec<TrackMetadata> = serde_json::from_str(&queue_json).unwrap_or_default();
 
         let position_ms = row.try_get::<i64, _>("position_ms")?.max(0) as u64;
         let shuffle = row.try_get::<i64, _>("shuffle")? != 0;
@@ -171,7 +173,10 @@ mod tests {
         assert!(!persistence.maybe_save_tick(&s3, 4_500).await.unwrap());
 
         // SQLite should still hold s1's position_ms while debounced.
-        let mid = SessionPersistence::load_session(&pool).await.unwrap().unwrap();
+        let mid = SessionPersistence::load_session(&pool)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(mid.position_ms, 1_000);
 
         // At 5,000 ms threshold, periodic tick writes.
@@ -183,7 +188,10 @@ mod tests {
         persistence.flush_now(&s5, 5_200).await.unwrap();
 
         let started = Instant::now();
-        let restored = SessionPersistence::load_session(&pool).await.unwrap().unwrap();
+        let restored = SessionPersistence::load_session(&pool)
+            .await
+            .unwrap()
+            .unwrap();
         let elapsed_ms = started.elapsed().as_millis();
 
         assert_eq!(restored.position_ms, 92_450);
