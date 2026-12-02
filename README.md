@@ -4,6 +4,7 @@
 
 **Lightweight, ad-free desktop YouTube Music player built with Tauri v2, Rust, and React.**
 
+[![Release](https://img.shields.io/badge/Release-v1.0.0-F43F5E?style=flat-square)](https://github.com/NaufalSaputraa/Nocturne/releases)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust&logoColor=black)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev/)
@@ -16,67 +17,76 @@
 
 ## Overview
 
-**Nocturne** is a fast, distraction-free desktop music player for YouTube Music. It pairs a native Rust backend (`libmpv` audio engine, `rustypipe` + `yt-dlp` stream extraction, SQLite persistence) with a modern dark-mode React interface featuring synced interactive lyrics and a dedicated Zen Lyrics view.
+**Nocturne** is a fast, distraction-free desktop music player for YouTube Music. It pairs a **Hybrid Native Rust Audio Engine** (`rodio` + `symphonia` + `cpal` by default, with automatic `libmpv-2.dll` fallback), dual-tier stream extraction (`rustypipe` + `rustypipe-botguard` + `yt-dlp`), and SQLite persistence with a **Quiet Obsidian + Dynamic Frosted Glass** React interface.
 
 ## Key Features
 
-- **Ad-Free YouTube Music Playback** — Stream and search tracks, albums, artists, and playlists via `rustypipe` with an optional `yt-dlp` fallback.
-- **Native `libmpv` Audio Engine** — Low-overhead audio playback with configurable audio quality, volume normalization, and crossfade duration.
-- **Interactive Synced Lyrics & Zen Mode** — Real-time synced lyrics from **LRCLIB** and **YouTube Music**, click-to-seek lyric lines, manual lyric timing offset controls, and a full-screen Zen Lyrics view with a radial seek ring.
-- **Offline Downloads & LRU Cache** — Download tracks for offline listening and manage a disk-backed LRU stream cache with configurable storage limits.
-- **OS & Desktop Integration** — Native Windows media controls (`souvlaki`), Discord Rich Presence, system tray minimization (`closeToTray`), and secure credential storage (`keyring`).
-- **Custom Frameless Window** — Sleek dark-themed desktop UI with a custom titlebar, queue/lyrics side panel, and full keyboard navigation.
+- **Hybrid Native Rust Audio Engine** — Low-latency `NativeAudioEngine` (`rodio` + `symphonia` + `cpal`) with progressive 256 KB spooling and DASH instant seek, plus automatic `libmpv-2.dll` fallback for `.webm`/Opus and non-`1.0x` playback speeds.
+- **Dual-Tier YouTube Music Extraction** — Primary extraction via `rustypipe` (+ `rustypipe-botguard` PO Token warm-up) with automatic `yt-dlp` circuit-breaker failover.
+- **Audiophile DSP & Playback Controls** — 10-band Parametric Equalizer with Equalizer APO `.txt` import/export, loudness normalization, crossfade, playback speed (`0.5x–2.0x`), Sleep Timer, SponsorBlock auto-skip, and AI-track filtering.
+- **Multi-Provider Word/Syllable-Synced Lyrics** — Parallel lyric aggregation (**BetterLyrics**, **LyricsPlus**, **LRCLIB**, **YouTube Music**), Japanese/Korean romanization, translation, MV intro sync, manual timing offset controls, Shareable Lyric Poster PNG export, and full-screen Zen Lyrics with a radial seek ring.
+- **Quiet Obsidian + Dynamic Frosted Glass UI** — Artwork-driven adaptive themes, selective Dynamic Frosted Glass on floating foreground chrome (with Settings toggle & `prefers-reduced-transparency` support), full English/Indonesian (`en`/`id`) localization, Command Palette (`Ctrl+K`), and floating Mini-Player.
+- **Offline Download Queue Manager & Library** — Pause/Resume (HTTP `Range` `206`), Retry, and Cancel download queue, disk-backed LRU cache, Local & Smart Playlists, Spotify playlist/album importer, Listening Stats with 90-day heatmap, Streak Flame, and Shareable Recap Card.
+- **OS & Ecosystem Integrations** — Windows SMTC (`souvlaki`), Discord Rich Presence, Last.fm & ListenBrainz scrobbling, System Tray (`closeToTray`), OS Keyring credential storage + browser sign-in, and signed Tauri Auto-Updater.
 
 ## Keyboard Shortcuts
 
 | Key | Action |
 | :--- | :--- |
 | `Space` | Play / Pause |
-| `ArrowRight` | Seek forward 5 seconds |
-| `ArrowLeft` | Seek backward 5 seconds |
+| `ArrowRight` / `ArrowLeft` | Seek forward / backward 5 seconds |
+| `ArrowUp` / `ArrowDown` | Volume up / down |
 | `M` | Mute / Unmute audio |
 | `L` | Toggle Zen Lyrics view |
+| `Ctrl+K` | Open Command Palette |
+| `Ctrl+B` | Toggle Sidebar |
+| `?` | Show Keyboard Shortcuts modal |
+| `Escape` | Close active modal / exit Zen Lyrics |
 
 ## Tech Stack
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Desktop & IPC** | Tauri v2, `tauri-plugin-shell`, Windows Tray Icon |
-| **Backend (Rust)** | `tokio`, `sqlx` (SQLite), `reqwest`, `libloading` (`libmpv`), `rustypipe`, `souvlaki`, `discord-rich-presence`, `keyring` |
-| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS v4, Zustand, Lucide React |
-| **Testing** | Vitest, Testing Library (`@testing-library/react`, `@testing-library/jest-dom`), jsdom |
+| **Desktop & IPC** | Tauri v2, `tauri-plugin-shell`, `tauri-plugin-updater`, System Tray |
+| **Audio & DSP (Rust)** | `rodio`, `symphonia`, `cpal`, `rusty_aac`, `ardftsrc`, `libloading` (`libmpv-2.dll`) |
+| **Backend & OS (Rust)** | `tokio`, `sqlx` (SQLite), `reqwest`, `rustypipe`, `ytmusic`, `souvlaki`, `discord-rich-presence`, `keyring`, `kakasi` |
+| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS v4, Framer Motion, Zustand, `@tanstack/react-virtual`, Lucide React |
+| **Quality & Testing** | `tsc`, `oxlint` (`--deny-warnings`), Vitest, Testing Library (`jsdom`), `cargo fmt`, `cargo clippy`, `cargo test` |
 
 ## Project Structure
 
 ```text
 Nocturne/
+├── .github/workflows/     # Multi-OS CI & automated signed Windows Release workflows
 ├── docs/                  # PRD, architecture blueprint, and UI/UX specs
 ├── src/                   # React + TypeScript frontend
-│   ├── components/        # Layout (Titlebar, Sidebar, PlayerDock, RightPanel), modals, lyrics, UI
-│   ├── hooks/             # Playback clock (rAF) and custom hooks
-│   ├── lib/               # Tauri IPC bindings and window controls
+│   ├── components/        # Layout (Titlebar, Sidebar, PlayerDock, RightPanel, AppModalHost), modals, lyrics, UI
+│   ├── hooks/             # Playback clock (rAF), shortcuts, event bridge, playback/library actions
+│   ├── lib/               # Tauri IPC bindings, i18n (en/id), adaptive color extraction, Equalizer APO
 │   ├── store/             # Zustand player store
-│   └── views/             # Home, Search, Playlist Detail, and Zen Lyrics views
+│   └── views/             # Home, Search, Playlist Detail, Stats, Zen Lyrics, and Mini-Player views
 └── src-tauri/             # Rust backend & Tauri configuration
-    ├── binaries/          # Runtime binaries (libmpv-2.dll, yt-dlp — ignored by git)
+    ├── binaries/          # Runtime binaries (libmpv-2.dll, yt-dlp, rustypipe-botguard — gitignored)
     └── src/
-        ├── audio/         # Audio engine and playback worker
-        ├── db/            # SQLite persistence
-        ├── extractor/     # Stream extraction, LRU cache, downloader, yt-dlp fallback
-        ├── metadata/      # Search, lyrics (LRCLIB / YTM), and sync
-        └── os/            # OS media controls integration
+        ├── audio/         # NativeAudioEngine, libmpv fallback, hybrid router, DSP, spool, worker
+        ├── commands/      # Tauri IPC command modules (audio, library, lyrics, account, system)
+        ├── db/            # SQLite persistence & session state
+        ├── extractor/     # Stream extraction, LRU cache, pause/resume downloader, yt-dlp fallback
+        ├── metadata/      # Search, multi-provider lyrics, sync, Spotify import, SponsorBlock, AI filter
+        └── os/            # SMTC media controls, Discord RPC, Last.fm/ListenBrainz scrobbling, power
 ```
 
 ## Getting Started
 
 ### Prerequisites
 
-- **Node.js** (v18+ recommended) and **npm**
+- **Node.js** (v22+ recommended) and **npm**
 - **Rust** toolchain (`rustup`, `cargo`)
 - **Tauri v2 prerequisites** for Windows (WebView2, MSVC Build Tools)
-- Runtime binaries placed in `src-tauri/binaries/`:
+- Runtime binaries placed in `src-tauri/binaries/` (see [`src-tauri/binaries/README.md`](./src-tauri/binaries/README.md)):
   - `libmpv-2.dll`
-  - `yt-dlp.exe` (for `yt-dlp` extraction fallback)
+  - `yt-dlp-x86_64-pc-windows-msvc.exe`
+  - `rustypipe-botguard-x86_64-pc-windows-msvc.exe`
 
 ### Installation & Development
 
@@ -88,19 +98,22 @@ npm install
 npm run tauri dev
 ```
 
-### Other Useful Scripts
+### Verification & Build Scripts
 
 ```bash
 # Run frontend dev server only (uses demo library outside Tauri)
 npm run dev
 
-# Run frontend unit & component tests
-npm test
+# Run TypeScript check, oxlint (--deny-warnings), and Vitest suite
+npm run check
 
 # Type-check and build frontend bundle
 npm run build
 
-# Build production Tauri installer
+# Run Rust checks & tests
+cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+
+# Build production Tauri installer & updater artifacts
 npm run tauri build
 ```
 

@@ -12,5 +12,15 @@ export default defineConfig({
       ignored: ['**/src-tauri/**'],
     },
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        manualChunks(id: string) {
+          if (id.includes('framer-motion')) return 'motion';
+          if (id.includes('lucide-react')) return 'icons';
+        },
+      },
+    },
+  },
   envPrefix: ['VITE_', 'TAURI_ENV_'],
 });

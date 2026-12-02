@@ -12,4 +12,9 @@ Place the Windows runtime binaries in this directory before creating a productio
    - Rename it to match Tauri's target-triple sidecar naming convention:
      `src-tauri/binaries/yt-dlp-x86_64-pc-windows-msvc.exe`
 
+3. **`rustypipe-botguard-x86_64-pc-windows-msvc.exe`**
+   - Download the Windows `x86_64-pc-windows-msvc` archive from `https://codeberg.org/ThetaDev/rustypipe-botguard/releases/latest`.
+   - Extract `rustypipe-botguard.exe` and rename it to:
+     `src-tauri/binaries/rustypipe-botguard-x86_64-pc-windows-msvc.exe`
+
 Unit tests (`cargo test`) mock external providers and do not require these binaries to be present on disk.
